@@ -16,7 +16,11 @@ mod traits;
 mod update_notifier;
 mod update_state;
 
-use clap::{Parser, crate_name};
+use clap::{
+    Parser,
+    builder::styling::{AnsiColor, Effects, Styles},
+    crate_name,
+};
 use color_eyre::eyre::Result;
 use commands::Commands;
 use github::Repository;
@@ -75,6 +79,12 @@ fn setup_logging() {
         .init();
 }
 
+const STYLES: Styles = Styles::styled()
+    .header(AnsiColor::Green.on_default().effects(Effects::BOLD))
+    .usage(AnsiColor::Green.on_default().effects(Effects::BOLD))
+    .literal(AnsiColor::Cyan.on_default().effects(Effects::BOLD))
+    .placeholder(AnsiColor::Cyan.on_default());
+
 #[derive(Parser)]
 #[command(
     author,
@@ -82,6 +92,7 @@ fn setup_logging() {
     about = fl!("command-komac"),
     long_about = None,
     disable_version_flag = true,
+    styles = STYLES,
 )]
 struct Cli {
     #[arg(short = 'v', short_alias = 'V', long, action = clap::builder::ArgAction::Version)]
