@@ -13,7 +13,7 @@ use crate::{
         pe::{PE, VSVersionInfo},
         squirrel::SquirrelError,
     },
-    traits::IntoWingetArchitecture,
+    traits::{AsciiExt, IntoWingetArchitecture},
 };
 
 const ORIGINAL_FILENAME: &str = "OriginalFilename";
@@ -127,14 +127,14 @@ impl Exe {
             r#type: ExeType::Generic(Box::new(Installer {
                 architecture: pe.winget_architecture(),
                 r#type: if string_table.is_some_and(|mut table| {
-                    let original_filename = table.swap_remove(ORIGINAL_FILENAME);
-                    let file_description = table.swap_remove(FILE_DESCRIPTION);
-
-                    BASIC_INSTALLER_KEYWORDS.iter().any(|keyword| {
-                        original_filename.is_some_and(|filename| filename.contains(keyword))
-                            || file_description
-                                .is_some_and(|description| description.contains(keyword))
-                    })
+                    [ORIGINAL_FILENAME, FILE_DESCRIPTION]
+                        .into_iter()
+                        .filter_map(|key| table.swap_remove(key))
+                        .any(|value| {
+                            BASIC_INSTALLER_KEYWORDS
+                                .iter()
+                                .any(|keyword| value.contains_ignore_ascii_case(keyword))
+                        })
                 }) {
                     Some(InstallerType::Exe)
                 } else {
