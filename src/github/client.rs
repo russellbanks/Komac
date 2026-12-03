@@ -473,13 +473,18 @@ impl GitHub {
 
     /// Deletes a branch created for a submission when a later step failed, so that it is not left
     /// on the fork, and returns the original result. A failure to delete the branch is logged and
-    /// never replaces the original error.
+    /// never replaces the original error. The branch is kept when the pull request may have been
+    /// created even though its response was lost.
     async fn delete_branch_on_error<T>(
         &self,
         fork_id: &Id,
         branch_name: &str,
         result: Result<T, GitHubError>,
+        pull_request_requested: bool,
     ) -> Result<T, GitHubError> {
+        if pull_request_may_exist(&result, pull_request_requested) {
+            return result;
+        }
         cleanup_on_error(
             result,
             || self.delete_branches(fork_id, [branch_name]),
@@ -514,6 +519,7 @@ impl GitHub {
                 winget_pkgs.default_branch_oid.clone(),
             )
             .await?;
+        let mut pull_request_requested = false;
         let result: Result<_, GitHubError> = async {
             let commit_title = CommitTitle::remove(identifier, version).to_string();
             let deletions = self
@@ -538,6 +544,7 @@ impl GitHub {
                 .deletions(deletions)
                 .create()
                 .await?;
+            pull_request_requested = true;
             let pull_request = self
                 .create_pull_request(
                     &winget_pkgs.id,
@@ -555,7 +562,7 @@ impl GitHub {
         }
         .await;
         let pull_request = self
-            .delete_branch_on_error(&fork.id, &branch_name, result)
+            .delete_branch_on_error(&fork.id, &branch_name, result, pull_request_requested)
             .await?;
 
         pr_progress.finish_and_clear();
@@ -584,6 +591,7 @@ impl GitHub {
         let pull_request_branch = self
             .create_branch(&fork.id, &branch_name, winget_pkgs.default_branch_oid)
             .await?;
+        let mut pull_request_requested = false;
         let result: Result<_, GitHubError> = async {
             let commit_title =
                 commit_title(identifier, version, UpdateState::get(version, versions));
@@ -617,6 +625,7 @@ impl GitHub {
                 .deletions(deletions)
                 .create()
                 .await?;
+            pull_request_requested = true;
             let pull_request = self
                 .create_pull_request(
                     &winget_pkgs.id,
@@ -634,7 +643,7 @@ impl GitHub {
             Ok(pull_request)
         }
         .await;
-        self.delete_branch_on_error(&fork.id, &branch_name, result)
+        self.delete_branch_on_error(&fork.id, &branch_name, result, pull_request_requested)
             .await
     }
 }
@@ -687,6 +696,19 @@ pub struct RepositoryData {
     pub default_branch_oid: GitObjectId,
 }
 
+/// Whether the pull request may exist even though creating it returned an error. A transport or
+/// response decoding error after the request was sent does not say whether GitHub created it.
+const fn pull_request_may_exist<T>(
+    result: &Result<T, GitHubError>,
+    pull_request_requested: bool,
+) -> bool {
+    pull_request_requested
+        && matches!(
+            result,
+            Err(GitHubError::Reqwest(_) | GitHubError::CynicRequest(_))
+        )
+}
+
 /// Runs `cleanup` only when `result` is an error, then returns `result` unchanged. If the cleanup
 /// itself fails, that failure is logged and the original error is still returned.
 async fn cleanup_on_error<T, F, Fut>(
@@ -712,7 +734,7 @@ mod tests {
 
     use color_eyre::eyre::eyre;
 
-    use super::{GitHubError, cleanup_on_error};
+    use super::{GitHubError, cleanup_on_error, pull_request_may_exist};
 
     fn failure(message: &'static str) -> GitHubError {
         GitHubError::GraphQL(eyre!(message))
@@ -772,5 +794,18 @@ mod tests {
 
         assert!(!deleted.get());
         assert_eq!(result.unwrap(), 1);
+    }
+
+    #[test]
+    fn pull_request_may_exist_after_an_ambiguous_request_error() {
+        let request_error = reqwest::Client::new().get("not a url").build().unwrap_err();
+        let ambiguous: Result<(), _> = Err(GitHubError::Reqwest(request_error));
+
+        assert!(pull_request_may_exist(&ambiguous, true));
+        assert!(!pull_request_may_exist(&ambiguous, false));
+        assert!(!pull_request_may_exist::<()>(
+            &Err(failure("rejected")),
+            true
+        ));
     }
 }
