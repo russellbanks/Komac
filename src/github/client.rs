@@ -10,6 +10,7 @@ use itertools::Itertools;
 use reqwest::Client;
 use secrecy::SecretString;
 use serde::de::DeserializeOwned;
+use tracing::warn;
 use winget_types::{
     DefaultLocaleManifest, InstallerManifest, LocaleManifest, Manifest, ManifestType,
     ManifestTypeWithLocale, PackageIdentifier, PackageVersion, VersionManifest,
@@ -470,6 +471,23 @@ impl GitHub {
         })
     }
 
+    /// Deletes a branch created for a submission when a later step failed, so that it is not left
+    /// on the fork, and returns the original result. A failure to delete the branch is logged and
+    /// never replaces the original error.
+    async fn delete_branch_on_error<T>(
+        &self,
+        fork_id: &Id,
+        branch_name: &str,
+        result: Result<T, GitHubError>,
+    ) -> Result<T, GitHubError> {
+        cleanup_on_error(
+            result,
+            || self.delete_branches(fork_id, [branch_name]),
+            branch_name,
+        )
+        .await
+    }
+
     #[builder(finish_fn = send)]
     pub async fn remove_version(
         &self,
@@ -496,41 +514,48 @@ impl GitHub {
                 winget_pkgs.default_branch_oid.clone(),
             )
             .await?;
-        let commit_title = CommitTitle::remove(identifier, version).to_string();
-        let deletions = self
-            .get_directory_content()
-            .owner(&fork.owner)
-            .branch_name(&branch_name)
-            .path(&PackagePath::new(identifier, Some(version), None))
-            .call()
-            .await?
-            .map(FileDeletion::new)
-            .collect::<Vec<_>>();
-        let _commit_url = self
-            .commit()
-            .branch_id(&pull_request_branch.id)
-            .head_sha(pull_request_branch.target.ok_or_else(|| {
-                GitHubError::GraphQL(eyre!(
-                    "branch {} was created without a target commit",
-                    pull_request_branch.name
-                ))
-            })?)
-            .message(&commit_title)
-            .deletions(deletions)
-            .create()
-            .await?;
+        let result: Result<_, GitHubError> = async {
+            let commit_title = CommitTitle::remove(identifier, version).to_string();
+            let deletions = self
+                .get_directory_content()
+                .owner(&fork.owner)
+                .branch_name(&branch_name)
+                .path(&PackagePath::new(identifier, Some(version), None))
+                .call()
+                .await?
+                .map(FileDeletion::new)
+                .collect::<Vec<_>>();
+            let _commit_url = self
+                .commit()
+                .branch_id(&pull_request_branch.id)
+                .head_sha(pull_request_branch.target.ok_or_else(|| {
+                    GitHubError::GraphQL(eyre!(
+                        "branch {} was created without a target commit",
+                        pull_request_branch.name
+                    ))
+                })?)
+                .message(&commit_title)
+                .deletions(deletions)
+                .create()
+                .await?;
+            let pull_request = self
+                .create_pull_request(
+                    &winget_pkgs.id,
+                    &fork.id,
+                    &format!("{}:{}", fork.owner, pull_request_branch.name),
+                    &winget_pkgs.default_branch_name,
+                    &commit_title,
+                    &pull_request_body()
+                        .issue_resolves(issue_resolves)
+                        .alternative_text(reason)
+                        .build(),
+                )
+                .await?;
+            Ok(pull_request)
+        }
+        .await;
         let pull_request = self
-            .create_pull_request(
-                &winget_pkgs.id,
-                &fork.id,
-                &format!("{}:{}", fork.owner, pull_request_branch.name),
-                &winget_pkgs.default_branch_name,
-                &commit_title,
-                &pull_request_body()
-                    .issue_resolves(issue_resolves)
-                    .alternative_text(reason)
-                    .build(),
-            )
+            .delete_branch_on_error(&fork.id, &branch_name, result)
             .await?;
 
         pr_progress.finish_and_clear();
@@ -559,50 +584,58 @@ impl GitHub {
         let pull_request_branch = self
             .create_branch(&fork.id, &branch_name, winget_pkgs.default_branch_oid)
             .await?;
-        let commit_title = commit_title(identifier, version, UpdateState::get(version, versions));
-        let additions = changes
-            .iter()
-            .map(|Change { path, manifest }| FileAddition::new(path, manifest))
-            .collect::<Vec<_>>();
-        let deletions = if replace_version.is_some() {
-            self.get_directory_content()
-                .owner(&current_user)
-                .branch_name(&branch_name)
-                .path(&PackagePath::new(identifier, replace_version, None))
-                .call()
-                .await?
-                .map(FileDeletion::new)
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        let _commit_url = self
-            .commit()
-            .branch_id(&pull_request_branch.id)
-            .head_sha(pull_request_branch.target.ok_or_else(|| {
-                GitHubError::GraphQL(eyre!(
-                    "branch {} was created without a target commit",
-                    pull_request_branch.name
-                ))
-            })?)
-            .message(&commit_title)
-            .additions(additions)
-            .deletions(deletions)
-            .create()
-            .await?;
-        self.create_pull_request(
-            &winget_pkgs.id,
-            &fork.id,
-            &format!("{current_user}:{}", pull_request_branch.name),
-            &winget_pkgs.default_branch_name,
-            &commit_title,
-            &pull_request_body()
-                .issue_resolves(issue_resolves)
-                .maybe_created_with(created_with)
-                .maybe_created_with_url(created_with_url)
-                .build(),
-        )
-        .await
+        let result: Result<_, GitHubError> = async {
+            let commit_title =
+                commit_title(identifier, version, UpdateState::get(version, versions));
+            let additions = changes
+                .iter()
+                .map(|Change { path, manifest }| FileAddition::new(path, manifest))
+                .collect::<Vec<_>>();
+            let deletions = if replace_version.is_some() {
+                self.get_directory_content()
+                    .owner(&current_user)
+                    .branch_name(&branch_name)
+                    .path(&PackagePath::new(identifier, replace_version, None))
+                    .call()
+                    .await?
+                    .map(FileDeletion::new)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let _commit_url = self
+                .commit()
+                .branch_id(&pull_request_branch.id)
+                .head_sha(pull_request_branch.target.ok_or_else(|| {
+                    GitHubError::GraphQL(eyre!(
+                        "branch {} was created without a target commit",
+                        pull_request_branch.name
+                    ))
+                })?)
+                .message(&commit_title)
+                .additions(additions)
+                .deletions(deletions)
+                .create()
+                .await?;
+            let pull_request = self
+                .create_pull_request(
+                    &winget_pkgs.id,
+                    &fork.id,
+                    &format!("{current_user}:{}", pull_request_branch.name),
+                    &winget_pkgs.default_branch_name,
+                    &commit_title,
+                    &pull_request_body()
+                        .issue_resolves(issue_resolves)
+                        .maybe_created_with(created_with)
+                        .maybe_created_with_url(created_with_url)
+                        .build(),
+                )
+                .await?;
+            Ok(pull_request)
+        }
+        .await;
+        self.delete_branch_on_error(&fork.id, &branch_name, result)
+            .await
     }
 }
 
@@ -652,4 +685,92 @@ pub struct RepositoryData {
     pub owner: String,
     pub default_branch_name: String,
     pub default_branch_oid: GitObjectId,
+}
+
+/// Runs `cleanup` only when `result` is an error, then returns `result` unchanged. If the cleanup
+/// itself fails, that failure is logged and the original error is still returned.
+async fn cleanup_on_error<T, F, Fut>(
+    result: Result<T, GitHubError>,
+    cleanup: F,
+    branch_name: &str,
+) -> Result<T, GitHubError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<(), GitHubError>>,
+{
+    if result.is_err()
+        && let Err(error) = cleanup().await
+    {
+        warn!("failed to delete branch {branch_name} after a failed submission: {error}");
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use color_eyre::eyre::eyre;
+
+    use super::{GitHubError, cleanup_on_error};
+
+    fn failure(message: &'static str) -> GitHubError {
+        GitHubError::GraphQL(eyre!(message))
+    }
+
+    #[tokio::test]
+    async fn deletes_branch_when_submission_fails() {
+        let deleted = Cell::new(false);
+        let result: Result<(), _> = cleanup_on_error(
+            Err(failure("create pull request failed")),
+            || async {
+                deleted.set(true);
+                Ok(())
+            },
+            "branch",
+        )
+        .await;
+
+        assert!(deleted.get());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("create pull request failed")
+        );
+    }
+
+    #[tokio::test]
+    async fn keeps_original_error_when_delete_fails() {
+        let result: Result<(), _> = cleanup_on_error(
+            Err(failure("create pull request failed")),
+            || async { Err(failure("delete failed")) },
+            "branch",
+        )
+        .await;
+
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("create pull request failed")
+        );
+    }
+
+    #[tokio::test]
+    async fn keeps_branch_when_submission_succeeds() {
+        let deleted = Cell::new(false);
+        let result = cleanup_on_error(
+            Ok(1),
+            || async {
+                deleted.set(true);
+                Ok(())
+            },
+            "branch",
+        )
+        .await;
+
+        assert!(!deleted.get());
+        assert_eq!(result.unwrap(), 1);
+    }
 }
