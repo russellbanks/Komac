@@ -19,7 +19,7 @@ use tracing::warn;
 use winget_types::{
     InstallerManifest, PackageIdentifier, PackageVersion,
     installer::{Architecture, Installer, InstallerType, NestedInstallerFiles},
-    url::{DecodedUrl, ReleaseNotesUrl},
+    url::{DecodedUrl, PackageUrl, ReleaseNotesUrl},
 };
 
 use crate::{
@@ -77,6 +77,9 @@ pub struct UpdateVersion {
 
     #[arg(long, value_hint = clap::ValueHint::Url, help = fl!("arg-update-release-notes-url"))]
     release_notes_url: Option<ReleaseNotesUrl>,
+
+    #[arg(long, value_hint = clap::ValueHint::Url, help = fl!("arg-update-package-url"))]
+    package_url: Option<PackageUrl>,
 
     #[arg(long, env = "KOMAC_CREATED_WITH", help = fl!("arg-created-with"))]
     created_with: Option<String>,
@@ -230,6 +233,7 @@ impl UpdateVersion {
             &self.version,
             &mut github_values,
             self.release_notes_url.as_ref(),
+            self.package_url.as_ref(),
         );
 
         let mut changes = manifests.create(

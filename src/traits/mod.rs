@@ -13,7 +13,7 @@ use winget_types::{
     Manifest, PackageVersion,
     installer::Architecture,
     locale::{DefaultLocaleManifest, LocaleManifest, ReleaseNotes},
-    url::ReleaseNotesUrl,
+    url::{PackageUrl, ReleaseNotesUrl},
 };
 
 use super::{
@@ -178,6 +178,7 @@ pub trait LocaleExt {
         package_version: &PackageVersion,
         github_values: &mut Option<GitHubValues>,
         release_notes_url: Option<&ReleaseNotesUrl>,
+        package_url: Option<&PackageUrl>,
     );
 }
 
@@ -187,8 +188,12 @@ impl LocaleExt for LocaleManifest {
         package_version: &PackageVersion,
         github_values: &mut Option<GitHubValues>,
         release_notes_url: Option<&ReleaseNotesUrl>,
+        package_url: Option<&PackageUrl>,
     ) {
         self.package_version.clone_from(package_version);
+        if let Some(package_url) = package_url {
+            self.package_url = Some(package_url.clone());
+        }
         self.release_notes_url = release_notes_url
             .or_else(|| github_values.as_ref()?.release_notes_url())
             .cloned();
@@ -203,8 +208,12 @@ impl LocaleExt for DefaultLocaleManifest {
         package_version: &PackageVersion,
         github_values: &mut Option<GitHubValues>,
         release_notes_url: Option<&ReleaseNotesUrl>,
+        package_url: Option<&PackageUrl>,
     ) {
         self.package_version.clone_from(package_version);
+        if let Some(package_url) = package_url {
+            self.package_url = Some(package_url.clone());
+        }
         if self.publisher_url.is_none() {
             self.publisher_url = github_values
                 .as_mut()
@@ -244,13 +253,81 @@ impl LocaleExt for DefaultLocaleManifest {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
     use rstest::rstest;
-    use winget_types::installer::Architecture;
+    use winget_types::{
+        PackageVersion,
+        installer::Architecture,
+        locale::{DefaultLocaleManifest, LocaleManifest},
+        url::PackageUrl,
+    };
 
     use super::{
         FromMachine, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386,
-        IMAGE_FILE_MACHINE_UNKNOWN,
+        IMAGE_FILE_MACHINE_UNKNOWN, LocaleExt,
     };
+
+    fn package_url(url: &str) -> PackageUrl {
+        PackageUrl::from_str(url).unwrap()
+    }
+
+    fn default_locale() -> DefaultLocaleManifest {
+        DefaultLocaleManifest {
+            package_url: Some(package_url(OLD_URL)),
+            ..DefaultLocaleManifest::default()
+        }
+    }
+
+    fn locale() -> LocaleManifest {
+        LocaleManifest {
+            package_url: Some(package_url(OLD_URL)),
+            ..LocaleManifest::default()
+        }
+    }
+
+    const OLD_URL: &str = "https://danielmevit.github.io/eqho/";
+    const NEW_URL: &str = "https://damt.xyz/";
+
+    #[test]
+    fn default_locale_replaces_package_url_when_one_is_given() {
+        let mut manifest = default_locale();
+        let version = PackageVersion::from_str("0.9.5").unwrap();
+
+        manifest.update(&version, &mut None, None, Some(&package_url(NEW_URL)));
+
+        assert_eq!(manifest.package_url, Some(package_url(NEW_URL)));
+    }
+
+    #[test]
+    fn locale_replaces_package_url_when_one_is_given() {
+        let mut manifest = locale();
+        let version = PackageVersion::from_str("0.9.5").unwrap();
+
+        manifest.update(&version, &mut None, None, Some(&package_url(NEW_URL)));
+
+        assert_eq!(manifest.package_url, Some(package_url(NEW_URL)));
+    }
+
+    #[test]
+    fn default_locale_keeps_package_url_when_none_is_given() {
+        let mut manifest = default_locale();
+        let version = PackageVersion::from_str("0.9.5").unwrap();
+
+        manifest.update(&version, &mut None, None, None);
+
+        assert_eq!(manifest.package_url, Some(package_url(OLD_URL)));
+    }
+
+    #[test]
+    fn locale_keeps_package_url_when_none_is_given() {
+        let mut manifest = locale();
+        let version = PackageVersion::from_str("0.9.5").unwrap();
+
+        manifest.update(&version, &mut None, None, None);
+
+        assert_eq!(manifest.package_url, Some(package_url(OLD_URL)));
+    }
 
     #[rstest]
     #[case(IMAGE_FILE_MACHINE_AMD64, Architecture::X64)]
