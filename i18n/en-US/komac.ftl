@@ -300,6 +300,7 @@ arg-sync-fork-owner = The owner of the fork, if it is not the authenticated user
 arg-token = GitHub personal access token with the `public_repo` scope
 arg-token-remove-skip-prompt = Skip the confirmation prompt to delete the token
 arg-token-update-token = The new token to store
+arg-update-package-url = URL to package's website, replacing the previous version's package URL
 arg-update-release-notes-url = URL to package's release notes
 arg-update-replace = Package version to replace
 arg-update-resolves = List of issues that updating this package would resolve
