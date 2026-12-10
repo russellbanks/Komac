@@ -55,6 +55,7 @@ pub struct UpdateVersion {
         num_args = 1..,
         required = true,
         value_hint = clap::ValueHint::Url,
+        value_parser = crate::manifests::url::parse_installer_url,
         help = fl!("arg-urls"),
     )]
     urls: Vec<Url>,

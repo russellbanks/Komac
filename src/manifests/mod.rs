@@ -28,7 +28,7 @@ use crate::{
 };
 
 pub mod manifest;
-mod url;
+pub(crate) mod url;
 
 pub struct Manifests {
     pub installer: InstallerManifest,
