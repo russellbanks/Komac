@@ -106,7 +106,7 @@ typed-path = "0.13.0"
 unic-langid = { version = "0.9.6", features = ["likelysubtags"] }
 url = { version = "2.5.9", features = ["serde"] }
 uuid = { version = "1.29.3", features = ["serde", "v4"] }
-walkdir = "2.5.1"
+walkdir = "3.1.1"
 winget-types = { version = "0.6.0", features = ["serde", "std", "chrono"] }
 zerocopy = { version = "0.8.66", features = ["derive", "std"] }
 zip = { version = "9.8.2", default-features = false, features = ["deflate", "deflate64"] }
