@@ -48,7 +48,6 @@ bon = "3.10.3"
 bzip2 = "0.6.1"
 cab = "0.6.0"
 camino = { version = "1.2.6", features = ["serde1"] }
-chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "cargo", "env"] }
 clap_complete = "4.6.12"
 codepage = "0.1.3"
@@ -69,11 +68,12 @@ inno = "0.7.6"
 inquire = "0.9.5"
 itertools = "0.15.0"
 itoa = "1.0.19"
+jiff = { version = "0.2.46", features = ["serde"] }
 keyring-core = "1.1.0"
 lzma-rust2 = { version = "0.25.0", features = ["std"] }
 memchr = "2.8.3"
 msi = "0.11.1"
-nt-time = { version = "0.15.0", features = ["chrono"] }
+nt-time = { version = "0.15.0", features = ["jiff"] }
 open = "5.4.5"
 owo-colors = "4.4.2"
 percent-encoding = "2.3.2"
@@ -107,7 +107,7 @@ unic-langid = { version = "0.9.6", features = ["likelysubtags"] }
 url = { version = "2.5.9", features = ["serde"] }
 uuid = { version = "1.29.3", features = ["serde", "v4"] }
 walkdir = "2.5.1"
-winget-types = { version = "0.6.0", features = ["serde", "std", "chrono"] }
+winget-types = { version = "0.6.0", features = ["serde", "std", "jiff"] }
 zerocopy = { version = "0.8.66", features = ["derive", "std"] }
 zip = { version = "9.8.2", default-features = false, features = ["deflate", "deflate64"] }
 

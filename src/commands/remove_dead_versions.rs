@@ -7,6 +7,7 @@ use color_eyre::{Result, eyre::Error};
 use futures_util::{StreamExt, TryFutureExt, TryStreamExt, stream};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use itertools::Itertools;
+use jiff::tz::TimeZone;
 use owo_colors::OwoColorize;
 use reqwest::{Client, StatusCode};
 use secrecy::SecretString;
@@ -262,6 +263,7 @@ async fn confirm_removal(
         .await?
         && pull_request.is_open()
     {
+        let created_at = pull_request.created_at.to_zoned(TimeZone::UTC);
         println!(
             "{}",
             fl!(
@@ -270,8 +272,8 @@ async fn confirm_removal(
                 version = version.to_string(),
                 status = StatusCode::NOT_FOUND.red().to_string(),
                 state = pull_request.state.id(),
-                date = pull_request.created_at.date_naive().to_string(),
-                time = pull_request.created_at.time().to_string()
+                date = created_at.date().to_string(),
+                time = created_at.time().to_string()
             )
         );
         return if auto {

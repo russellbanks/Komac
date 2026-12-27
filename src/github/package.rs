@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use anstream::println;
-use chrono::Local;
 use color_eyre::eyre::{Result, bail};
+use jiff::tz::TimeZone;
 use owo_colors::OwoColorize;
 use tokio::try_join;
 use winget_types::{PackageIdentifier, PackageVersion};
@@ -73,7 +73,7 @@ impl Package<'_, '_, Versioned> {
             return Ok(true);
         };
 
-        let created_at = pull_request.created_at.with_timezone(&Local);
+        let created_at = pull_request.created_at.to_zoned(TimeZone::system());
         println!(
             "{}",
             fl!(
@@ -81,7 +81,7 @@ impl Package<'_, '_, Versioned> {
                 state = pull_request.state.id(),
                 identifier = self.identifier.as_str(),
                 version = self.version.to_string(),
-                date = created_at.date_naive().to_string(),
+                date = created_at.date().to_string(),
                 time = created_at.time().to_string()
             )
         );
