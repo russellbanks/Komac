@@ -11,12 +11,12 @@ mod window_message;
 
 use std::cmp::{Ordering, max};
 
-use chrono::DateTime;
 use compact_str::{ToCompactString, format_compact};
 use creation_disposition::CreationDisposition;
 pub use del_flags::DelFlags;
 pub use exec_flag::{ExecFlag, ExecFlags};
 use generic_access_rights::GenericAccessRights;
+use jiff::Timestamp;
 use message_box::MessageBoxFlags;
 use nt_time::FileTime;
 use push_pop::PushPop;
@@ -657,14 +657,14 @@ impl Entry {
                 allow_ignore: _allow_ignore,
             } => {
                 let name = state.get_string(name.get());
-                let date = if *datetime == U64::MAX_VALUE {
-                    debug!(r#"ExtractFile: "{name}""#);
-                    None
-                } else {
-                    let date = DateTime::from(FileTime::new(datetime.get()));
+                // NSIS uses `u64::MAX` to represent no date. This is past the maximum timestamp, so it
+                // becomes `None`, as does any other date that is out of range.
+                let date = Timestamp::try_from(FileTime::new(datetime.get())).ok();
+                if let Some(date) = date {
                     debug!(r#"ExtractFile: "{name}" {date}"#);
-                    Some(date)
-                };
+                } else {
+                    debug!(r#"ExtractFile: "{name}""#);
+                }
                 state.file_system.create_file(
                     &*name.to_string_lossy(),
                     date,
