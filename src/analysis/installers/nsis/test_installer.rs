@@ -95,11 +95,7 @@ impl TestInstaller {
 
     /// `File "name"`
     pub fn extract_file(&mut self, name: &str, contents: &[u8]) {
-        let position = if self.is_solid || self.compression == Compression::None {
-            self.add_data(contents, false)
-        } else {
-            self.add_data(&self.compress(contents), true)
-        };
+        let position = self.add_file(contents);
         self.extract_file_at(name, position);
     }
 
@@ -117,16 +113,32 @@ impl TestInstaller {
 
     /// `WriteUninstaller "name"`
     pub fn write_uninstaller(&mut self, name: &str) {
-        // The installer only stores the differences from its own stub, rather than an executable.
-        // If this was read as one, it would have an unknown machine type.
-        let contents = 0x40_u32.to_le_bytes().repeat(32);
-        let position = if self.is_solid || self.compression == Compression::None {
-            self.add_data(&contents, false)
-        } else {
-            self.add_data(&self.compress(&contents), true)
-        };
+        // The installer stores the uninstaller's icons, rather than an executable. If this was read
+        // as one, it would have an unknown machine type.
+        let icons = 0x40_u32.to_le_bytes().repeat(32);
+        let position = self.add_file(&icons);
+        self.write_uninstaller_at(name, position, i32::try_from(icons.len()).unwrap());
+    }
+
+    /// `WriteUninstaller "name"`, for an installer that uses `!uninstfinalize`.
+    pub fn write_finalized_uninstaller(&mut self, name: &str) {
+        // The installer stores a complete uninstaller, which has the same stub as the installer
+        let position = self.add_file(&pe(IMAGE_FILE_MACHINE_I386));
+        self.write_uninstaller_at(name, position, 0);
+    }
+
+    fn write_uninstaller_at(&mut self, name: &str, position: i32, icon_size: i32) {
         let name = self.string(name);
-        self.entry(62, [name, position, 0, NONE, 0, 0]);
+        self.entry(62, [name, position, icon_size, NONE, 0, 0]);
+    }
+
+    /// Adds a file, compressing it separately if the installer is not solid, returning its position.
+    fn add_file(&mut self, contents: &[u8]) -> i32 {
+        if self.is_solid || self.compression == Compression::None {
+            self.add_data(contents, false)
+        } else {
+            self.add_data(&self.compress(contents), true)
+        }
     }
 
     /// Adds a data block prefixed with its size, returning its position.

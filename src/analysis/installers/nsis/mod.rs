@@ -338,11 +338,16 @@ mod tests {
         assert_eq!(analyze(&installer).architecture, Architecture::X86);
     }
 
-    #[test]
-    fn architecture_from_msix_with_uninstaller() {
-        let mut installer = TestInstaller::new(Compression::Zlib, false);
+    #[rstest]
+    #[case::default(TestInstaller::write_uninstaller)]
+    #[case::finalized(TestInstaller::write_finalized_uninstaller)]
+    fn architecture_from_msix_with_uninstaller(
+        #[case] write_uninstaller: fn(&mut TestInstaller, &str),
+        #[values(false, true)] is_solid: bool,
+    ) {
+        let mut installer = TestInstaller::new(Compression::Zlib, is_solid);
         installer.extract_file("TestApp.msix", &msix("x64"));
-        installer.write_uninstaller("Uninstall.exe");
+        write_uninstaller(&mut installer, "Uninstall.exe");
 
         assert_eq!(analyze(&installer).architecture, Architecture::X64);
     }
