@@ -3,6 +3,7 @@ mod del_flags;
 mod exec_flag;
 mod generic_access_rights;
 mod message_box;
+mod ns_exec;
 mod push_pop;
 mod seek_from;
 mod show_window;
@@ -18,6 +19,7 @@ pub use exec_flag::{ExecFlag, ExecFlags};
 use generic_access_rights::GenericAccessRights;
 use jiff::Timestamp;
 use message_box::MessageBoxFlags;
+use ns_exec::NS_EXEC_DLL;
 use nt_time::FileTime;
 use push_pop::PushPop;
 use seek_from::SeekFrom;
@@ -668,7 +670,7 @@ impl Entry {
                 state.file_system.create_file(
                     &*name.to_string_lossy(),
                     date,
-                    position.get().unsigned_abs(),
+                    u64::from(position.get().unsigned_abs()),
                     RelativeLocation::Current,
                 );
             }
@@ -1107,6 +1109,8 @@ impl Entry {
                         && let Some(call) = state.stack.pop()
                     {
                         state.mock_caller.call(&call.to_string_lossy());
+                    } else if dll_file_name.as_nsis_str().ends_with(NS_EXEC_DLL) {
+                        ns_exec::call(&function.to_string_lossy(), state);
                     }
                     debug!(
                         "CallInstDLL: {dll_file_name} {function}{}",
@@ -1414,7 +1418,7 @@ impl Entry {
             }
             Self::WriteUninstaller {
                 name,
-                offset,
+                offset: _offset,
                 icon_size: _icon_size,
                 alternative_path,
             } => {
@@ -1441,10 +1445,13 @@ impl Entry {
                     state.get_string(alternative_path.get())
                 };
                 debug!(r#"WriteUninstaller: "{name}""#);
+                // The installer's data only has what is needed to turn a copy of the installer's stub
+                // into the uninstaller, not the uninstaller itself, so there isn't a position to read
+                // it from
                 state.file_system.create_file(
                     &*name.to_string_lossy(),
                     None,
-                    offset.get().unsigned_abs(),
+                    None,
                     RelativeLocation::Current,
                 );
             }

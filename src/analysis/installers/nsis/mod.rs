@@ -8,23 +8,24 @@ mod registry;
 mod section;
 mod state;
 mod strings;
+#[cfg(test)]
+mod test_installer;
 mod variables;
 mod version;
 
 use std::{
     io,
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek},
 };
 
-use bzip2::read::BzDecoder;
 use camino::{Utf8Path, Utf8PathBuf};
+use color_eyre::eyre::{Report, Result};
 pub use error::NsisError;
-use flate2::{Decompress, read::ZlibDecoder};
 use msi::LanguageId;
 use registry::Registry;
 use state::NsisState;
 use strsim::levenshtein;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 use typed_path::{Utf8Component, Utf8WindowsPathBuf};
 use variables::Variables;
 use winget_types::{
@@ -36,19 +37,19 @@ use winget_types::{
 };
 
 use super::{
-    super::extensions::EXE,
+    super::extensions::{APPX, EXE, MSIX},
+    msix_family::Msix,
     nsis::{
         entry::{Entry, EntryError},
-        file_system::FsEntry,
+        file_system::{FileSystem, FsEntry},
         first_header::FirstHeader,
-        header::{Compression, Decoder, Decompressed, Header},
+        header::{Decompressed, Files, Header},
     },
     pe::{PE, utils::machine_from_exe_reader},
-    utils::{LzmaStreamHeader, RELATIVE_PROGRAM_FILES_64, RELATIVE_TEMP_FOLDER},
+    utils::{RELATIVE_PROGRAM_FILES_64, RELATIVE_TEMP_FOLDER},
 };
 use crate::{
     analysis::{Installers, installers::nsis::first_header::finder::FirstHeaderFinder},
-    read::ReadBytesExt,
     traits::{FromMachine, IntoWingetArchitecture},
 };
 
@@ -73,10 +74,7 @@ impl Nsis {
 
         let Decompressed {
             data: decompressed_data,
-            is_solid,
-            non_solid_start_offset,
-            compression,
-            decoder,
+            files,
         } = Header::decompress(&mut reader, finder.first_header())?;
 
         let architecture = pe.winget_architecture();
@@ -142,57 +140,7 @@ impl Nsis {
             })
             .or_else(|| {
                 let app_name = state.get_string(state.language_table.name_offset()?);
-                state
-                    .file_system
-                    .files()
-                    .filter(|file| {
-                        Utf8Path::new(file.name())
-                            .extension()
-                            .is_some_and(|extension| extension.eq_ignore_ascii_case(EXE))
-                    })
-                    .min_by_key(|file| levenshtein(file.name(), &app_name.to_string_lossy()))
-                    .and_then(|file| {
-                        let mut position = file.position()?;
-                        if !is_solid {
-                            position += finder.data_offset()
-                                + u64::from(non_solid_start_offset)
-                                + size_of::<u32>() as u64;
-                        }
-
-                        let mut decoder = if is_solid {
-                            let decoder = decoder.into_inner();
-                            decoder.seek(SeekFrom::Start(position)).ok()?;
-                            match compression {
-                                Compression::Lzma(filter_flag) => {
-                                    decoder
-                                        .seek_relative(
-                                            i64::try_from(position).ok()? + i64::from(filter_flag),
-                                        )
-                                        .ok()?;
-                                    let header = decoder.read_t::<LzmaStreamHeader>().ok()?;
-                                    Decoder::new_lzma1(decoder, header).ok()?
-                                }
-                                Compression::BZip2 => Decoder::BZip2(BzDecoder::new(decoder)),
-                                Compression::Zlib => {
-                                    Decoder::Zlib(ZlibDecoder::new_with_decompress(
-                                        decoder,
-                                        Decompress::new(false),
-                                    ))
-                                }
-                                Compression::None => Decoder::None(decoder),
-                            }
-                        } else {
-                            decoder
-                        };
-
-                        if is_solid {
-                            // Seek to file
-                            io::copy(&mut decoder.by_ref().take(position), &mut io::sink()).ok()?;
-                        }
-
-                        let machine = machine_from_exe_reader(decoder).ok()?;
-                        Some(Architecture::from_machine(machine))
-                    })
+                payload_architecture(&state.file_system, files, &app_name.to_string_lossy())
             });
 
         Ok(Self {
@@ -209,6 +157,53 @@ impl Nsis {
 
         self.registry.get_value_by_name(DISPLAY_NAME)
     }
+}
+
+/// Returns the architecture of the app that the installer extracts.
+///
+/// This is the executable whose name is the most similar to the app's name. If there are no
+/// executables, the most similar MSIX package is used instead.
+fn payload_architecture<R: Read + Seek>(
+    file_system: &FileSystem,
+    files: Files<R>,
+    app_name: &str,
+) -> Option<Architecture> {
+    let find_position = |extensions: &[&str]| {
+        file_system
+            .files()
+            .filter_map(|file| Some((file.name(), file.position()?)))
+            .filter(|(name, _)| {
+                Utf8Path::new(name).extension().is_some_and(|extension| {
+                    extensions
+                        .iter()
+                        .any(|expected| extension.eq_ignore_ascii_case(expected))
+                })
+            })
+            .min_by_key(|(name, _)| levenshtein(name, app_name))
+            .map(|(_, position)| position)
+    };
+
+    let architecture = if let Some(position) = find_position(&[EXE]) {
+        files
+            .read(position)
+            .and_then(machine_from_exe_reader)
+            .map(Architecture::from_machine)
+            .map_err(Report::from)
+    } else {
+        let position = find_position(&[MSIX, APPX])?;
+        msix_architecture(files, position)
+    };
+
+    architecture
+        .inspect_err(|error| warn!("Failed to read the architecture of the app: {error}"))
+        .ok()
+}
+
+fn msix_architecture<R: Read + Seek>(files: Files<R>, position: u64) -> Result<Architecture> {
+    // Reading a ZIP file requires seeking, which isn't possible while decompressing
+    let mut msix = tempfile::tempfile()?;
+    io::copy(&mut files.read(position)?, &mut msix)?;
+    Ok(Msix::new(msix)?.architecture())
 }
 
 impl Installers for Nsis {
@@ -264,5 +259,115 @@ impl Installers for Nsis {
         };
 
         vec![installer]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use rstest::rstest;
+    use winget_types::installer::Architecture;
+
+    use super::{
+        Nsis,
+        header::Compression,
+        test_installer::{TestInstaller, msix, pe},
+    };
+    use crate::analysis::installers::pe::{
+        IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386, PE,
+    };
+
+    fn analyze(installer: &TestInstaller) -> Nsis {
+        let mut reader = Cursor::new(installer.build());
+        let pe = PE::read_from(&mut reader).unwrap();
+        Nsis::new(reader, &pe).unwrap()
+    }
+
+    /// <https://github.com/russellbanks/Komac/issues/2037>
+    #[test]
+    fn continues_after_checking_ns_exec_exit_code() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.push(r#"powershell.exe -File "$PLUGINSDIR\install.ps1""#);
+        installer.call_plugin("nsExec.dll", "ExecToStack");
+        installer.pop_to_0();
+        installer.abort_unless_0_equals("0");
+        installer.write_registry_string("DisplayName", TestInstaller::APP_NAME);
+
+        let nsis = analyze(&installer);
+
+        assert_eq!(
+            nsis.display_name().map(ToString::to_string).as_deref(),
+            Some(TestInstaller::APP_NAME)
+        );
+    }
+
+    #[rstest]
+    #[case::zlib(Compression::Zlib, false)]
+    #[case::zlib_solid(Compression::Zlib, true)]
+    #[case::lzma(Compression::Lzma(false), false)]
+    #[case::lzma_solid(Compression::Lzma(false), true)]
+    #[case::uncompressed(Compression::None, false)]
+    fn architecture_from_exe(#[case] compression: Compression, #[case] is_solid: bool) {
+        for (machine, architecture) in [
+            (IMAGE_FILE_MACHINE_AMD64, Architecture::X64),
+            (IMAGE_FILE_MACHINE_ARM64, Architecture::Arm64),
+            (IMAGE_FILE_MACHINE_I386, Architecture::X86),
+        ] {
+            let mut installer = TestInstaller::new(compression, is_solid);
+            installer.extract_file("readme.txt", b"An unrelated file before the executable");
+            installer.extract_file("Test App.exe", &pe(machine));
+
+            assert_eq!(analyze(&installer).architecture, architecture);
+        }
+    }
+
+    #[test]
+    fn architecture_from_stored_exe_in_compressed_installer() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.extract_stored_file("Test App.exe", &pe(IMAGE_FILE_MACHINE_AMD64));
+
+        assert_eq!(analyze(&installer).architecture, Architecture::X64);
+    }
+
+    #[rstest]
+    fn uninstaller_is_not_used_for_architecture(#[values(false, true)] is_solid: bool) {
+        let mut installer = TestInstaller::new(Compression::Zlib, is_solid);
+        installer.write_uninstaller("Uninstall.exe");
+
+        assert_eq!(analyze(&installer).architecture, Architecture::X86);
+    }
+
+    #[test]
+    fn architecture_from_msix_with_uninstaller() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.extract_file("TestApp.msix", &msix("x64"));
+        installer.write_uninstaller("Uninstall.exe");
+
+        assert_eq!(analyze(&installer).architecture, Architecture::X64);
+    }
+
+    #[rstest]
+    #[case::zlib(Compression::Zlib, false)]
+    #[case::zlib_solid(Compression::Zlib, true)]
+    #[case::lzma(Compression::Lzma(false), false)]
+    #[case::lzma_solid(Compression::Lzma(false), true)]
+    #[case::uncompressed(Compression::None, false)]
+    fn architecture_from_msix(#[case] compression: Compression, #[case] is_solid: bool) {
+        let mut installer = TestInstaller::new(compression, is_solid);
+        installer.extract_file("Microsoft.VCLibs.appx", &msix("x86"));
+        installer.extract_file("TestApp.msix", &msix("x64"));
+        installer.extract_file("Microsoft.WindowsAppRuntime.msix", &msix("arm64"));
+
+        assert_eq!(analyze(&installer).architecture, Architecture::X64);
+    }
+
+    #[test]
+    fn architecture_from_stored_msix_in_compressed_installer() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.extract_stored_file("TestApp.msix", &msix("x64"));
+        installer.extract_file("readme.txt", &[0; 1 << 17]);
+
+        assert_eq!(analyze(&installer).architecture, Architecture::X64);
     }
 }

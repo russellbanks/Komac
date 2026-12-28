@@ -175,6 +175,17 @@ impl Msix {
     }
 }
 
+impl Msix {
+    /// Returns the package's processor architecture.
+    pub fn architecture(&self) -> Architecture {
+        self.manifest
+            .identity
+            .processor_architecture
+            .parse()
+            .unwrap_or(Architecture::X86)
+    }
+}
+
 impl Installers for Msix {
     fn installers(&self) -> Vec<Installer> {
         let is_appx = self
@@ -200,12 +211,7 @@ impl Installers for Msix {
                         .map(|target_device_family| target_device_family.min_version)
                         .min()
                 }),
-            architecture: self
-                .manifest
-                .identity
-                .processor_architecture
-                .parse()
-                .unwrap_or(Architecture::X86),
+            architecture: self.architecture(),
             r#type: if is_appx {
                 Some(InstallerType::Appx)
             } else {

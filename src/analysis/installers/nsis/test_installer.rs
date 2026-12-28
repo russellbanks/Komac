@@ -1,0 +1,289 @@
+//! Builds minimal NSIS installers to test against.
+
+use std::io::{Cursor, Write};
+
+use flate2::write::DeflateEncoder;
+use lzma_rust2::{LzmaOptions, LzmaWriter};
+use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+use super::header::Compression;
+use crate::analysis::installers::pe::IMAGE_FILE_MACHINE_I386;
+
+/// The value of a jump, string or flag operand that has no effect.
+const NONE: i32 = 0;
+
+/// An NSIS installer with a single section and a 32-bit stub.
+pub struct TestInstaller {
+    compression: Compression,
+    is_solid: bool,
+    strings: Vec<u8>,
+    entries: Vec<[i32; 7]>,
+    data: Vec<u8>,
+}
+
+impl TestInstaller {
+    pub const APP_NAME: &str = "Test App";
+
+    /// The offset of [`Self::APP_NAME`] in the strings block, which starts with an empty string.
+    const APP_NAME_OFFSET: i32 = 1;
+
+    pub fn new(compression: Compression, is_solid: bool) -> Self {
+        let mut installer = Self {
+            compression,
+            is_solid,
+            strings: vec![0],
+            entries: Vec::new(),
+            data: Vec::new(),
+        };
+        assert_eq!(installer.string(Self::APP_NAME), Self::APP_NAME_OFFSET);
+        installer
+    }
+
+    /// Adds a string to the strings block, returning its offset.
+    fn string(&mut self, string: impl AsRef<[u8]>) -> i32 {
+        let offset = self.strings.len();
+        self.strings.extend(string.as_ref());
+        self.strings.push(0);
+        i32::try_from(offset).unwrap()
+    }
+
+    fn entry(&mut self, opcode: i32, operands: [i32; 6]) {
+        let mut entry = [opcode; 7];
+        entry[1..].copy_from_slice(&operands);
+        self.entries.push(entry);
+    }
+
+    /// `Push "string"`
+    pub fn push(&mut self, string: &str) {
+        let string = self.string(string);
+        self.entry(31, [string, 0, 0, 0, 0, 0]);
+    }
+
+    /// `Pop $0`
+    pub fn pop_to_0(&mut self) {
+        self.entry(31, [0, 1, 0, 0, 0, 0]);
+    }
+
+    /// `StrCmp $0 "string" +2` followed by `Abort`
+    pub fn abort_unless_0_equals(&mut self, string: &str) {
+        // The code for a variable, followed by the encoded index of `$0`
+        let variable = self.string(b"\x03\x80\x80");
+        let string = self.string(string);
+        // Jump addresses are encoded as the index of the entry + 1
+        let after_abort = i32::try_from(self.entries.len()).unwrap() + 3;
+        self.entry(26, [variable, string, after_abort, NONE, 0, 0]);
+        self.entry(3, [NONE; 6]);
+    }
+
+    /// `CallInstDLL "$PLUGINSDIR\dll" function`
+    pub fn call_plugin(&mut self, dll: &str, function: &str) {
+        let dll = self.string(format!(r"$PLUGINSDIR\{dll}"));
+        let function = self.string(function);
+        self.entry(44, [dll, function, 0, 0, 0, 0]);
+    }
+
+    /// `WriteRegStr HKCU "Software" "name" "value"`
+    pub fn write_registry_string(&mut self, name: &str, value: &str) {
+        const HKEY_CURRENT_USER: i32 = 0x8000_0001_u32.cast_signed();
+        const REG_SZ: i32 = 1;
+
+        let key = self.string("Software");
+        let name = self.string(name);
+        let value = self.string(value);
+        self.entry(51, [HKEY_CURRENT_USER, key, name, value, REG_SZ, REG_SZ]);
+    }
+
+    /// `File "name"`
+    pub fn extract_file(&mut self, name: &str, contents: &[u8]) {
+        let position = if self.is_solid || self.compression == Compression::None {
+            self.add_data(contents, false)
+        } else {
+            self.add_data(&self.compress(contents), true)
+        };
+        self.extract_file_at(name, position);
+    }
+
+    /// `File "name"`, for a file that is not compressed even if the installer is.
+    pub fn extract_stored_file(&mut self, name: &str, contents: &[u8]) {
+        let position = self.add_data(contents, false);
+        self.extract_file_at(name, position);
+    }
+
+    fn extract_file_at(&mut self, name: &str, position: i32) {
+        // A date of `u64::MAX` represents no date
+        let name = self.string(name);
+        self.entry(20, [0, name, position, -1, -1, 0]);
+    }
+
+    /// `WriteUninstaller "name"`
+    pub fn write_uninstaller(&mut self, name: &str) {
+        // The installer only stores the differences from its own stub, rather than an executable.
+        // If this was read as one, it would have an unknown machine type.
+        let contents = 0x40_u32.to_le_bytes().repeat(32);
+        let position = if self.is_solid || self.compression == Compression::None {
+            self.add_data(&contents, false)
+        } else {
+            self.add_data(&self.compress(&contents), true)
+        };
+        let name = self.string(name);
+        self.entry(62, [name, position, 0, NONE, 0, 0]);
+    }
+
+    /// Adds a data block prefixed with its size, returning its position.
+    fn add_data(&mut self, data: &[u8], is_compressed: bool) -> i32 {
+        let position = self.data.len();
+        self.data.extend(data_block(data, is_compressed));
+        i32::try_from(position).unwrap()
+    }
+
+    fn compress(&self, data: &[u8]) -> Vec<u8> {
+        /// `lc = 3`, `lp = 0`, `pb = 2`
+        const LZMA_PROPS: u8 = 0x5D;
+        const LZMA_DICTIONARY_SIZE: u32 = 1 << 16;
+
+        match self.compression {
+            Compression::Lzma(_) => {
+                let options = LzmaOptions {
+                    dict_size: LZMA_DICTIONARY_SIZE,
+                    ..LzmaOptions::default()
+                };
+                let mut out = vec![LZMA_PROPS];
+                out.extend(LZMA_DICTIONARY_SIZE.to_le_bytes());
+                let mut writer = LzmaWriter::new_no_header(out, &options, true).unwrap();
+                writer.write_all(data).unwrap();
+                writer.finish().unwrap()
+            }
+            Compression::Zlib => {
+                let mut encoder = DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                encoder.write_all(data).unwrap();
+                encoder.finish().unwrap()
+            }
+            Compression::BZip2 => unimplemented!("NSIS uses a modified bzip2 format"),
+            Compression::None => data.to_vec(),
+        }
+    }
+
+    /// Returns the uncompressed header, which contains the script.
+    pub fn header(&self) -> Vec<u8> {
+        const BLOCKS: usize = 8;
+        const HEADER_SIZE: usize = size_of::<u32>() * (1 + BLOCKS * 2 + 58);
+        const CODE_ON_INIT: usize = 10;
+        const CODE_ON_INST_SUCCESS: usize = 11;
+
+        let section = [NONE; 6];
+
+        let mut entries = self.entries.clone();
+        entries.push([1, 0, 0, 0, 0, 0, 0]); // Return
+
+        let mut strings = self.strings.clone();
+        strings.resize(strings.len().next_multiple_of(size_of::<u32>()), 0);
+
+        let mut language_table = 1033_u16.to_le_bytes().to_vec();
+        for field in [0, 0, NONE, NONE, Self::APP_NAME_OFFSET] {
+            language_table.extend(field.to_le_bytes());
+        }
+
+        let to_bytes = |ints: &[i32]| ints.iter().copied().flat_map(i32::to_le_bytes).collect();
+        let blocks: [(Vec<u8>, usize); BLOCKS] = [
+            (Vec::new(), 0),
+            (to_bytes(&section), 1),
+            (to_bytes(entries.as_flattened()), entries.len()),
+            (strings, 0),
+            (language_table, 1),
+            (Vec::new(), 0),
+            (Vec::new(), 0),
+            (Vec::new(), 0),
+        ];
+
+        let mut header = 0_u32.to_le_bytes().to_vec();
+        let mut offset = HEADER_SIZE;
+        for (block, count) in &blocks {
+            header.extend(u32::try_from(offset).unwrap().to_le_bytes());
+            header.extend(u32::try_from(*count).unwrap().to_le_bytes());
+            offset += block.len();
+        }
+
+        let mut fields = [NONE; 58];
+        fields[CODE_ON_INIT] = -1;
+        fields[CODE_ON_INST_SUCCESS] = -1;
+        header.extend(fields.into_iter().flat_map(i32::to_le_bytes));
+
+        assert_eq!(header.len(), HEADER_SIZE);
+        header.extend(blocks.into_iter().flat_map(|(block, _)| block));
+        header
+    }
+
+    /// Returns the installer's executable.
+    pub fn build(&self) -> Vec<u8> {
+        let header = self.header();
+        let header_size = u32::try_from(header.len()).unwrap().to_le_bytes();
+
+        let data = if self.is_solid {
+            self.compress(&[&header_size, &*header, &*self.data].concat())
+        } else {
+            let is_compressed = self.compression != Compression::None;
+            let mut data = data_block(&self.compress(&header), is_compressed);
+            data.extend(&self.data);
+            data
+        };
+
+        let mut installer = pe(IMAGE_FILE_MACHINE_I386);
+        installer.extend(0_u32.to_le_bytes());
+        installer.extend(b"\xEF\xBE\xAD\xDENullsoftInst");
+        installer.extend(header_size);
+        installer.extend(u32::try_from(data.len()).unwrap().to_le_bytes());
+        installer.extend(data);
+        installer
+    }
+}
+
+fn data_block(data: &[u8], is_compressed: bool) -> Vec<u8> {
+    let size = u32::try_from(data.len()).unwrap() | (u32::from(is_compressed) << 31);
+    [&size.to_le_bytes(), data].concat()
+}
+
+/// Returns a 32-bit executable with a single empty section and the given COFF machine type.
+pub fn pe(machine: u16) -> Vec<u8> {
+    const PE_OFFSET: u32 = 0x40;
+    const SECTION_OFFSET: u32 = 0x200;
+    const SECTION_SIZE: u32 = 0x200;
+
+    let mut pe = b"MZ".to_vec();
+    pe.resize(0x3C, 0);
+    pe.extend(PE_OFFSET.to_le_bytes());
+    pe.extend(b"PE\0\0");
+
+    let mut coff_header = [0; 20];
+    coff_header[..2].copy_from_slice(&machine.to_le_bytes());
+    coff_header[2..4].copy_from_slice(&1_u16.to_le_bytes());
+    pe.extend(coff_header);
+
+    let mut optional_header = [0; 96];
+    optional_header[..2].copy_from_slice(&0x10B_u16.to_le_bytes());
+    pe.extend(optional_header);
+
+    let mut section_header = [0; 40];
+    section_header[16..20].copy_from_slice(&SECTION_SIZE.to_le_bytes());
+    section_header[20..24].copy_from_slice(&SECTION_OFFSET.to_le_bytes());
+    pe.extend(section_header);
+
+    pe.resize((SECTION_OFFSET + SECTION_SIZE) as usize, 0);
+    pe
+}
+
+/// Returns an MSIX package with the given processor architecture.
+pub fn msix(architecture: &str) -> Vec<u8> {
+    let manifest = format!(
+        r#"<Package>
+            <Identity Name="Test" Publisher="CN=Test" Version="1.0.0.0" ProcessorArchitecture="{architecture}" />
+        </Package>"#
+    );
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, contents) in [("AppxManifest.xml", &*manifest), ("AppxSignature.p7x", "")] {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(contents.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
