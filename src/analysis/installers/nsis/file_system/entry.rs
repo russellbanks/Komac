@@ -8,7 +8,7 @@ pub enum FsEntry {
     File {
         name: CompactString,
         modified_at: Option<Timestamp>,
-        position: Option<u64>,
+        position: u64,
     },
     Link {
         name: CompactString,
@@ -28,15 +28,15 @@ impl FsEntry {
         Self::Directory(CompactString::const_new("/"))
     }
 
-    /// Creates a new file [`FsEntry`] from a name, an optional modified at [timestamp], and the
-    /// position of its data in the installer if it was extracted from it.
+    /// Creates a new file [`FsEntry`] from a name, an optional modified at [timestamp], and a
+    /// position.
     ///
     /// [timestamp]: Timestamp
     pub fn new_file<T, D, P>(name: T, modified_at: D, position: P) -> Self
     where
         T: Into<CompactString>,
         D: Into<Option<Timestamp>>,
-        P: Into<Option<u64>>,
+        P: Into<u64>,
     {
         Self::File {
             name: name.into(),
@@ -80,15 +80,6 @@ impl FsEntry {
     pub const fn modified_at(&self) -> Option<&Timestamp> {
         match self {
             Self::File { modified_at, .. } => modified_at.as_ref(),
-            Self::Link { .. } | Self::Directory(_) => None,
-        }
-    }
-
-    /// Returns the position of the file's data in the installer, or None if this entry was not
-    /// extracted from it.
-    pub const fn position(&self) -> Option<u64> {
-        match self {
-            Self::File { position, .. } => *position,
             Self::Link { .. } | Self::Directory(_) => None,
         }
     }

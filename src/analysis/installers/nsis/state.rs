@@ -273,6 +273,24 @@ impl<'data> NsisState<'data> {
         value.parse_int(radix).unwrap_or_default()
     }
 
+    /// Returns the name of every file that the script can extract, along with the position of its
+    /// data in the installer.
+    ///
+    /// This includes files that were deleted afterwards and files in branches that weren't executed,
+    /// such as those for other architectures.
+    pub fn extractable_files(&self) -> impl Iterator<Item = (NsisCow<'data>, u64)> {
+        self.entries.iter().filter_map(|entry| {
+            let Entry::ExtractFile { name, position, .. } = entry else {
+                return None;
+            };
+
+            Some((
+                self.get_string(name.get()),
+                position.get().unsigned_abs().into(),
+            ))
+        })
+    }
+
     /// Execute a NSIS code section.
     ///
     /// <https://github.com/NSIS-Dev/nsis/blob/v311/Source/exehead/exec.c#L79>

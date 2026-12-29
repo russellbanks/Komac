@@ -668,7 +668,7 @@ impl Entry {
                 state.file_system.create_file(
                     &*name.to_string_lossy(),
                     date,
-                    u64::from(position.get().unsigned_abs()),
+                    position.get().unsigned_abs(),
                     RelativeLocation::Current,
                 );
             }
@@ -1409,7 +1409,7 @@ impl Entry {
             }
             Self::WriteUninstaller {
                 name,
-                offset: _offset,
+                offset,
                 icon_size: _icon_size,
                 alternative_path,
             } => {
@@ -1436,14 +1436,10 @@ impl Entry {
                     state.get_string(alternative_path.get())
                 };
                 debug!(r#"WriteUninstaller: "{name}""#);
-                // https://github.com/NSIS-Dev/nsis/blob/v311/Source/build.cpp#L3112
-                // The offset is of the icons to patch into a copy of the installer's stub or, if
-                // `!uninstfinalize` was used, of a complete uninstaller made from that stub. Neither
-                // gives the architecture of the app, so don't keep the position.
                 state.file_system.create_file(
                     &*name.to_string_lossy(),
                     None,
-                    None,
+                    offset.get().unsigned_abs(),
                     RelativeLocation::Current,
                 );
             }

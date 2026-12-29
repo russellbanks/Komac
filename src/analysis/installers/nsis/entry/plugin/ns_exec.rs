@@ -40,8 +40,10 @@ pub fn call(function: NsisStr, state: &mut NsisState) {
         state.stack.push(state.encode("").into());
     }
 
-    let exit_code = if is_process_search(&command) || is_installed_search(&command) {
+    let exit_code = if is_output_search(&command) || is_installed_search(&command) {
         "1"
+    } else if is_process_search(&command) {
+        else_exit_code(&command).unwrap_or("1")
     } else {
         "0"
     };
@@ -59,52 +61,70 @@ fn is_option(argument: &str) -> bool {
         || argument.eq_ignore_ascii_case("/MBCS")
 }
 
-/// Returns `true` if the command searches for a running process.
+/// Returns `true` if the command searches the output of another command with `find` or `findstr`.
+///
+/// Commands are assumed to not have any output, so nothing is found. Installers use this to check
+/// whether the app is running, as `tasklist` succeeds even if there are no matching processes.
+fn is_output_search(command: &str) -> bool {
+    command.split('|').skip(1).any(|filter| {
+        words(filter)
+            .next()
+            .is_some_and(|word| is_program(word, "find") || is_program(word, "findstr"))
+    })
+}
+
+/// Returns `true` if the command searches for a running process with PowerShell.
 ///
 /// Installers use this to check whether the app is already running, where an exit code of `0` means
 /// that it is. electron-builder installers quit in that case, before anything has been installed.
 ///
-/// `tasklist` succeeds even if there are no matching processes, so it is only a search if its output
-/// is passed to `find` or `findstr`.
-///
 /// <https://github.com/electron-userland/electron-builder/blob/v26.0.0/packages/app-builder-lib/templates/nsis/include/allowOnlyOneInstallerInstance.nsh>
 fn is_process_search(command: &str) -> bool {
-    let is_filtered_task_list = command.split_once('|').is_some_and(|(list, filter)| {
-        list.contains_ignore_ascii_case("tasklist") && filter.contains_ignore_ascii_case("find")
-    });
-
-    (is_filtered_task_list
-        || command.contains_ignore_ascii_case("Get-Process")
-        || command.contains_ignore_ascii_case("Win32_Process"))
+    ["Get-Process", "Win32_Process"]
+        .iter()
+        .any(|search| command.contains_ignore_ascii_case(search))
         && !command.contains_ignore_ascii_case("Stop-Process")
 }
 
-/// Returns `true` if the command searches for an installed service, registry key or program.
+/// Returns the exit code from `else { exit 1 }` in a PowerShell command, which is used when what
+/// the command searches for was not found.
+fn else_exit_code(command: &str) -> Option<&str> {
+    command
+        .split(|char: char| !char.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .tuple_windows()
+        .find(|(keyword, exit, code)| {
+            keyword.eq_ignore_ascii_case("else")
+                && exit.eq_ignore_ascii_case("exit")
+                && code.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .map(|(.., code)| code)
+}
+
+/// Returns `true` if the command searches for an installed service or registry key.
 ///
 /// Like with running processes, an exit code of `0` means that it was found, and installers may quit
 /// if the app is already installed.
 fn is_installed_search(command: &str) -> bool {
-    let is_program = |word: &str, name: &str| {
-        Utf8WindowsPath::new(word)
-            .file_stem()
-            .is_some_and(|stem| stem.eq_ignore_ascii_case(name))
-    };
+    words(command).tuple_windows().any(|(word, next)| {
+        (is_program(word, "reg") && next.eq_ignore_ascii_case("query"))
+            || (is_program(word, "sc")
+                && (next.eq_ignore_ascii_case("query") || next.eq_ignore_ascii_case("queryex")))
+    })
+}
 
-    let mut words = command
+/// Returns the words of a command, without any quotes.
+fn words(command: &str) -> impl Iterator<Item = &str> + Clone {
+    command
         .split(|char: char| char.is_whitespace() || char == '"')
         .filter(|word| !word.is_empty())
-        .peekable();
+}
 
-    // `where` is also a PowerShell alias and a WMIC keyword, so it has to be the command itself
-    words.peek().is_some_and(|word| is_program(word, "where"))
-        || words.tuple_windows().any(|(word, next)| {
-            (word.eq_ignore_ascii_case("/c") && is_program(next, "where"))
-                || (is_program(word, "reg") && next.eq_ignore_ascii_case("query"))
-                || (is_program(word, "sc")
-                    && ["query", "queryex"]
-                        .iter()
-                        .any(|query| next.eq_ignore_ascii_case(query)))
-        })
+/// Returns `true` if the word is the name of the program or a path to it.
+fn is_program(word: &str, name: &str) -> bool {
+    Utf8WindowsPath::new(word)
+        .file_stem()
+        .is_some_and(|stem| stem.eq_ignore_ascii_case(name))
 }
 
 #[cfg(test)]
@@ -186,17 +206,43 @@ mod tests {
     #[case::service("sc query AppService")]
     #[case::service_path(r#""C:\Windows\System32\sc.exe" QUERYEX AppService"#)]
     #[case::registry(r#"cmd.exe /C "reg.exe query HKLM\Software\App /v Version""#)]
-    #[case::program("where app.exe")]
-    #[case::program_cmd(r"%SystemRoot%\System32\cmd.exe /c where.exe app")]
     fn finds_nothing_installed(#[case] command: &str) {
         assert_eq!(call("Exec", &[command]), ["1"]);
+    }
+
+    /// Installers use `where` to check that a program they need is installed.
+    #[rstest]
+    #[case::program("where git")]
+    #[case::cmd(r"%SystemRoot%\System32\cmd.exe /c where.exe git")]
+    fn finds_required_programs(#[case] command: &str) {
+        assert_eq!(call("Exec", &[command]), ["0"]);
+    }
+
+    /// Commands are assumed to have no output, which `find` and `findstr` fail to find anything in.
+    #[rstest]
+    #[case::wmic(r#"cmd /c wmic process get name | find "App.exe""#)]
+    #[case::net("cmd /c net start | findstr AppService")]
+    #[case::path(r#"cmd /c sc qc App |"%SystemRoot%\System32\FIND.EXE" /I "App""#)]
+    #[case::chained(r#"cmd /c net start | find "App" >NUL && exit 0 || exit 1"#)]
+    fn finds_nothing_in_output(#[case] command: &str) {
+        assert_eq!(call("Exec", &[command]), ["1"]);
+    }
+
+    /// The exit codes for whether a process was found are chosen by the script.
+    #[rstest]
+    #[case::found_is_0("if (Get-Process App) { exit 0 } else { exit 1 }", "1")]
+    #[case::found_is_1("if (Get-Process App) {exit 1} else {exit 0}", "0")]
+    #[case::found_is_0_uppercase("IF (Get-Process App) { EXIT 0 } ELSE { EXIT 2 }", "2")]
+    fn uses_exit_code_for_no_running_processes(#[case] script: &str, #[case] expected: &str) {
+        let command = format!(r#"powershell.exe -C "{script}""#);
+
+        assert_eq!(call("Exec", &[&command]), [expected]);
     }
 
     #[rstest]
     #[case::service("sc create AppService binPath= query.exe")]
     #[case::registry(r"reg add HKLM\Software\App /v query")]
-    #[case::wmic(r#"wmic process where "name='App.exe'" call terminate"#)]
-    #[case::power_shell(r#"powershell.exe -C "Get-Service | where Name -eq App | Remove-Service""#)]
+    #[case::find("find.exe /C setup.log")]
     fn commands_similar_to_queries_succeed(#[case] command: &str) {
         assert_eq!(call("Exec", &[command]), ["0"]);
     }

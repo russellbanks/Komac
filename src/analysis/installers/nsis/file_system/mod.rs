@@ -118,7 +118,7 @@ impl FileSystem {
     }
 
     /// Creates a file from a path relative to a [`location`], an optional modified at
-    /// [timestamp], and the position of its data in the installer if it was extracted from it.
+    /// [timestamp], and a position.
     ///
     /// [timestamp]: Timestamp
     /// [location]: RelativeLocation
@@ -132,7 +132,7 @@ impl FileSystem {
     where
         T: AsRef<Utf8WindowsPath>,
         D: Into<Option<Timestamp>>,
-        P: Into<Option<u64>>,
+        P: Into<u64>,
     {
         let path = path.as_ref();
 

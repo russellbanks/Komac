@@ -6,7 +6,7 @@ use flate2::write::DeflateEncoder;
 use lzma_rust2::{LzmaOptions, LzmaWriter};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
-use super::header::Compression;
+use super::{entry::DelFlags, header::Compression};
 use crate::analysis::installers::pe::IMAGE_FILE_MACHINE_I386;
 
 /// The value of a jump, string or flag operand that has no effect.
@@ -109,6 +109,28 @@ impl TestInstaller {
         // A date of `u64::MAX` represents no date
         let name = self.string(name);
         self.entry(20, [0, name, position, -1, -1, 0]);
+    }
+
+    /// `${If} ${RunningX64}`, `File "x64\name"`, `${Else}`, `File "x86\name"`, `${EndIf}`
+    pub fn extract_file_if_running_x64(&mut self, name: &str, x64: &[u8], x86: &[u8]) {
+        // The result of the system call isn't simulated, which leaves this on the stack
+        self.push("|");
+        self.pop_to_0();
+        let variable = self.string(b"\x03\x80\x80");
+        let zero = self.string("0");
+        // Jump addresses are encoded as the index of the entry + 1
+        let else_address = i32::try_from(self.entries.len()).unwrap() + 4;
+        self.entry(26, [variable, zero, else_address, NONE, 0, 0]);
+        self.extract_file(name, x64);
+        self.entry(2, [else_address + 1, 0, 0, 0, 0, 0]);
+        self.extract_file(name, x86);
+    }
+
+    /// `RMDir /r "path"`
+    pub fn remove_directory(&mut self, path: &str) {
+        let path = self.string(path);
+        let flags = DelFlags::DIRECTORY | DelFlags::RECURSE;
+        self.entry(23, [path, flags.bits().cast_signed(), 0, 0, 0, 0]);
     }
 
     /// `WriteUninstaller "name"`
