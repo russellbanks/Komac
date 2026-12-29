@@ -3,11 +3,10 @@ mod del_flags;
 mod exec_flag;
 mod generic_access_rights;
 mod message_box;
-mod ns_exec;
+pub mod plugin;
 mod push_pop;
 mod seek_from;
 mod show_window;
-pub mod system;
 mod window_message;
 
 use std::cmp::{Ordering, max};
@@ -19,7 +18,6 @@ pub use exec_flag::{ExecFlag, ExecFlags};
 use generic_access_rights::GenericAccessRights;
 use jiff::Timestamp;
 use message_box::MessageBoxFlags;
-use ns_exec::NS_EXEC_DLL;
 use nt_time::FileTime;
 use push_pop::PushPop;
 use seek_from::SeekFrom;
@@ -1104,14 +1102,7 @@ impl Entry {
                 let function = state.get_string(function.get());
 
                 if *display_text == I32::ZERO {
-                    if dll_file_name.as_nsis_str().ends_with("System.dll")
-                        && function == "Call"
-                        && let Some(call) = state.stack.pop()
-                    {
-                        state.mock_caller.call(&call.to_string_lossy());
-                    } else if dll_file_name.as_nsis_str().ends_with(NS_EXEC_DLL) {
-                        ns_exec::call(&function.to_string_lossy(), state);
-                    }
+                    plugin::call(dll_file_name.as_nsis_str(), function.as_nsis_str(), state);
                     debug!(
                         "CallInstDLL: {dll_file_name} {function}{}",
                         if no_unload.get() == 1 {

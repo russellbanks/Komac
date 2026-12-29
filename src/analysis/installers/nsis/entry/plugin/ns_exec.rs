@@ -1,8 +1,7 @@
-use super::super::state::NsisState;
-use crate::traits::AsciiExt;
-
-/// The file name of the nsExec plugin.
-pub const NS_EXEC_DLL: &str = "nsExec.dll";
+use crate::{
+    analysis::installers::nsis::{state::NsisState, strings::NsisStr},
+    traits::AsciiExt,
+};
 
 /// Simulates the effect that calling a function of the nsExec plugin has on the stack.
 ///
@@ -12,12 +11,11 @@ pub const NS_EXEC_DLL: &str = "nsExec.dll";
 /// The command isn't run, so it is assumed to have succeeded without any output.
 ///
 /// <https://github.com/NSIS-Dev/nsis/blob/v311/Contrib/nsExec/nsexec.c>
-pub fn call(function: &str, state: &mut NsisState) {
-    let is_exec_to_stack = match function {
-        "Exec" | "ExecToLog" => false,
-        "ExecToStack" => true,
-        _ => return,
-    };
+pub fn call(function: NsisStr, state: &mut NsisState) {
+    let is_exec_to_stack = function == "ExecToStack";
+    if !is_exec_to_stack && function != "Exec" && function != "ExecToLog" {
+        return;
+    }
 
     let command = loop {
         match state

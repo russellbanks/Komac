@@ -7,7 +7,7 @@ use zerocopy::{FromBytes, I32, LE, U16};
 
 use super::{
     Variables,
-    entry::{Entry, EntryError, ExecFlags, system::MockCaller},
+    entry::{Entry, EntryError, ExecFlags, plugin::MockCaller},
 };
 use crate::analysis::installers::nsis::{
     NsisError,
