@@ -19,8 +19,9 @@ use std::{
 };
 
 use camino::{Utf8Path, Utf8PathBuf};
-use color_eyre::eyre::{Report, Result};
+use color_eyre::eyre::Result;
 pub use error::NsisError;
+use itertools::Itertools;
 use msi::LanguageId;
 use registry::Registry;
 use state::NsisState;
@@ -165,45 +166,79 @@ impl Nsis {
 /// executables, the most similar MSIX package is used instead.
 fn payload_architecture<R: Read + Seek>(
     file_system: &FileSystem,
-    files: Files<R>,
+    mut files: Files<R>,
     app_name: &str,
 ) -> Option<Architecture> {
-    let find_position = |extensions: &[&str]| {
-        file_system
-            .files()
-            .filter_map(|file| Some((file.name(), file.position()?)))
-            .filter(|(name, _)| {
-                Utf8Path::new(name).extension().is_some_and(|extension| {
-                    extensions
-                        .iter()
-                        .any(|expected| extension.eq_ignore_ascii_case(expected))
-                })
-            })
-            .min_by_key(|(name, _)| levenshtein(name, app_name))
-            .map(|(_, position)| position)
-    };
+    let positions = positions_by_name(file_system, app_name, &[EXE]);
+    if !positions.is_empty() {
+        return combined_architecture(positions, |position| {
+            let machine = machine_from_exe_reader(files.read(position)?)?;
+            Ok(Architecture::from_machine(machine))
+        });
+    }
 
-    let architecture = if let Some(position) = find_position(&[EXE]) {
-        files
-            .read(position)
-            .and_then(machine_from_exe_reader)
-            .map(Architecture::from_machine)
-            .map_err(Report::from)
-    } else {
-        let position = find_position(&[MSIX, APPX])?;
-        msix_architecture(files, position)
-    };
-
-    architecture
-        .inspect_err(|error| warn!("Failed to read the architecture of the app: {error}"))
-        .ok()
+    let positions = positions_by_name(file_system, app_name, &[MSIX, APPX]);
+    combined_architecture(positions, |position| {
+        // Reading a ZIP file requires seeking, which isn't possible while decompressing
+        let mut msix = tempfile::tempfile()?;
+        io::copy(&mut files.read(position)?, &mut msix)?;
+        Ok(Msix::new(msix)?.architecture())
+    })
 }
 
-fn msix_architecture<R: Read + Seek>(files: Files<R>, position: u64) -> Result<Architecture> {
-    // Reading a ZIP file requires seeking, which isn't possible while decompressing
-    let mut msix = tempfile::tempfile()?;
-    io::copy(&mut files.read(position)?, &mut msix)?;
-    Ok(Msix::new(msix)?.architecture())
+/// Returns the positions of the files with any of the extensions whose name is the most similar to
+/// the app's name.
+///
+/// There is more than one if files with the same name are extracted to different directories.
+fn positions_by_name(file_system: &FileSystem, app_name: &str, extensions: &[&str]) -> Vec<u64> {
+    let files = file_system
+        .files()
+        .filter_map(|file| Some((file.name(), file.position()?)))
+        .filter(|(name, _)| {
+            Utf8Path::new(name).extension().is_some_and(|extension| {
+                extensions
+                    .iter()
+                    .any(|expected| extension.eq_ignore_ascii_case(expected))
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let Some((closest_name, _)) = files
+        .iter()
+        .min_by_key(|(name, _)| levenshtein(name, app_name))
+    else {
+        return Vec::new();
+    };
+
+    files
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(closest_name))
+        .map(|&(_, position)| position)
+        .unique()
+        .collect()
+}
+
+/// Returns the architecture of an app from each of its files.
+///
+/// If any of them are x86, the app is x86, as x86 apps can still install on x64 systems. Otherwise,
+/// this is the architecture of the first file that could be read.
+fn combined_architecture(
+    positions: Vec<u64>,
+    mut read_architecture: impl FnMut(u64) -> Result<Architecture>,
+) -> Option<Architecture> {
+    let mut architecture = None;
+
+    for position in positions {
+        match read_architecture(position) {
+            Ok(Architecture::X86) => return Some(Architecture::X86),
+            Ok(file_architecture) => {
+                architecture.get_or_insert(file_architecture);
+            }
+            Err(error) => warn!("Failed to read the architecture of the app: {error}"),
+        }
+    }
+
+    architecture
 }
 
 impl Installers for Nsis {
@@ -320,6 +355,49 @@ mod tests {
 
             assert_eq!(analyze(&installer).architecture, architecture);
         }
+    }
+
+    /// If the app is extracted for several architectures, it can be installed on x86 systems if one
+    /// of them is x86.
+    #[rstest]
+    #[case::x64_then_x86([IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386], Architecture::X86)]
+    #[case::x86_then_x64([IMAGE_FILE_MACHINE_I386, IMAGE_FILE_MACHINE_AMD64], Architecture::X86)]
+    #[case::x64_then_arm64([IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64], Architecture::X64)]
+    fn architecture_from_exes_with_the_same_name(
+        #[case] machines: [u16; 2],
+        #[case] expected: Architecture,
+        #[values(Compression::Zlib, Compression::Lzma(false))] compression: Compression,
+        #[values(false, true)] is_solid: bool,
+    ) {
+        let mut installer = TestInstaller::new(compression, is_solid);
+        for (directory, machine) in ["first", "second"].into_iter().zip(machines) {
+            installer.extract_file(&format!(r"{directory}\Test App.exe"), &pe(machine));
+        }
+
+        assert_eq!(analyze(&installer).architecture, expected);
+    }
+
+    #[test]
+    fn helper_does_not_change_architecture() {
+        let mut installer = TestInstaller::new(Compression::Zlib, true);
+        installer.extract_file("Helper.exe", &pe(IMAGE_FILE_MACHINE_I386));
+        installer.extract_file("Test App.exe", &pe(IMAGE_FILE_MACHINE_AMD64));
+
+        assert_eq!(analyze(&installer).architecture, Architecture::X64);
+    }
+
+    /// 16-bit executables have an `NE` header, and MS-DOS executables don't have either.
+    #[rstest]
+    #[case::invalid_dos_signature(b"MZ", b"\0\0")]
+    #[case::invalid_pe_signature(b"PE\0\0", b"NE\0\0")]
+    fn invalid_exe_is_not_used_for_architecture(#[case] signature: &[u8], #[case] invalid: &[u8]) {
+        let mut exe = pe(IMAGE_FILE_MACHINE_AMD64);
+        let offset = memchr::memmem::find(&exe, signature).unwrap();
+        exe[offset..offset + invalid.len()].copy_from_slice(invalid);
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.extract_file("Test App.exe", &exe);
+
+        assert_eq!(analyze(&installer).architecture, Architecture::X86);
     }
 
     #[test]

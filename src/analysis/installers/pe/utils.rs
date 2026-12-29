@@ -1,11 +1,11 @@
-use std::{io, io::Read, mem::offset_of};
+use std::{io, io::Read};
 
 use zerocopy::LE;
 
-use super::DosHeader;
+use super::{DosHeader, Signature};
 use crate::read::ReadBytesExt;
 
-/// Returns the machine value from a PE executable reader.
+/// Returns the machine value from a PE executable reader, or an error if it isn't a PE executable.
 ///
 /// The reader's cursor is expected to be at the start of the executable.
 /// This function does not require the underlying reader to implement [`Seek`], instead seeking
@@ -17,24 +17,18 @@ pub fn machine_from_exe_reader<R>(mut reader: R) -> io::Result<u16>
 where
     R: Read,
 {
-    const PE_POINTER_OFFSET: u8 = offset_of!(DosHeader, pe_pointer) as u8;
+    let dos_header = DosHeader::try_read_from_io(&mut reader)?;
 
-    let mut void = io::sink();
-
-    // Seek to COFF header offset inside exe
-    io::copy(
-        &mut reader.by_ref().take(PE_POINTER_OFFSET.into()),
-        &mut void,
-    )?;
-
-    let coff_offset = reader.read_u32::<LE>()?;
-
-    let Some(read_count) = coff_offset.checked_sub(PE_POINTER_OFFSET.into()) else {
-        return Err(io::Error::other("Invalid PE COFF offset"));
+    let Some(read_count) =
+        u64::from(dos_header.pe_pointer()).checked_sub(size_of::<DosHeader>() as u64)
+    else {
+        return Err(io::Error::other("Invalid PE offset"));
     };
 
-    // Seek to machine value
-    io::copy(&mut reader.by_ref().take(u64::from(read_count)), &mut void)?;
+    // Seek to PE header
+    io::copy(&mut reader.by_ref().take(read_count), &mut io::sink())?;
+
+    let _signature = Signature::try_read_from(&mut reader)?;
 
     reader.read_u16::<LE>()
 }

@@ -241,8 +241,7 @@ impl Header {
             compressed_header_size &= !IS_COMPRESSED_MASK;
         }
 
-        // In a non-solid installer, the files are stored directly after the compressed header
-        let files_offset = reader.stream_position()? + u64::from(compressed_header_size);
+        let header_offset = reader.stream_position()?;
 
         debug!(?compression, is_solid, compressed_header_size);
 
@@ -264,9 +263,23 @@ impl Header {
         let mut decompressed_data = vec![0; first_header.length_of_header() as usize];
         decoder.read_exact(&mut decompressed_data)?;
 
+        let (files_offset, solid_header_size) = if is_solid {
+            // The header is prefixed with its size
+            let header_size = (size_of::<u32>() + decompressed_data.len()) as u64;
+            (header_offset, Some(header_size))
+        } else {
+            // The files are stored directly after the compressed header
+            (header_offset + u64::from(compressed_header_size), None)
+        };
+
         Ok(Decompressed {
             data: decompressed_data,
-            files: Files::new(decoder, compression, is_solid, files_offset),
+            files: Files::new(
+                decoder.into_inner(),
+                compression,
+                files_offset,
+                solid_header_size,
+            ),
         })
     }
 
