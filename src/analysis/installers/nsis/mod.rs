@@ -14,12 +14,13 @@ mod variables;
 mod version;
 
 use std::{
+    fs::File,
     io,
     io::{Read, Seek},
 };
 
 use camino::Utf8PathBuf;
-use color_eyre::eyre::Result;
+use color_eyre::eyre::{OptionExt, Result};
 pub use error::NsisError;
 use itertools::Itertools;
 use msi::LanguageId;
@@ -38,8 +39,8 @@ use winget_types::{
 };
 
 use super::{
-    super::extensions::{APPX, EXE, MSIX},
-    msix_family::Msix,
+    super::extensions::{APPX, APPX_BUNDLE, EXE, MSIX, MSIX_BUNDLE},
+    msix_family::{Msix, bundle::MsixBundle},
     nsis::{
         entry::{Entry, EntryError},
         file_system::FsEntry,
@@ -159,9 +160,9 @@ impl Nsis {
 
 /// Returns the architecture of the app that the installer extracts.
 ///
-/// This is read from the executable or MSIX package whose name is the most similar to the app's
-/// name. Several files are equally similar if the app is included for different architectures, in
-/// which case this is the one that can be installed on the most systems.
+/// This is read from the executable, MSIX package or MSIX bundle whose name is the most similar to
+/// the app's name. Several files are equally similar if the app is included for different
+/// architectures, in which case this is the one that can be installed on the most systems.
 fn payload_architecture<R: Read + Seek>(
     state: &NsisState,
     mut files: Files<R>,
@@ -175,10 +176,13 @@ fn payload_architecture<R: Read + Seek>(
             let name = name.to_string_lossy();
             let name = Utf8WindowsPath::new(&*name);
             let extension = name.extension()?;
-            let read_architecture = if extension.eq_ignore_ascii_case(EXE) {
+            let is_extension = |other| extension.eq_ignore_ascii_case(other);
+            let read_architecture = if is_extension(EXE) {
                 exe_architecture
-            } else if extension.eq_ignore_ascii_case(MSIX) || extension.eq_ignore_ascii_case(APPX) {
+            } else if is_extension(MSIX) || is_extension(APPX) {
                 msix_architecture
+            } else if is_extension(MSIX_BUNDLE) || is_extension(APPX_BUNDLE) {
+                msix_bundle_architecture
             } else {
                 return None;
             };
@@ -204,10 +208,27 @@ fn exe_architecture<R: Read + Seek>(files: &mut Files<R>, position: u64) -> Resu
 }
 
 fn msix_architecture<R: Read + Seek>(files: &mut Files<R>, position: u64) -> Result<Architecture> {
-    // Reading a ZIP file requires seeking, which isn't possible while decompressing
-    let mut msix = tempfile::tempfile()?;
-    io::copy(&mut files.read(position)?, &mut msix)?;
-    Ok(Msix::new(msix)?.architecture())
+    Ok(Msix::new(extract_to_temp_file(files, position)?)?.architecture())
+}
+
+fn msix_bundle_architecture<R: Read + Seek>(
+    files: &mut Files<R>,
+    position: u64,
+) -> Result<Architecture> {
+    MsixBundle::new(extract_to_temp_file(files, position)?)?
+        .msix_files
+        .iter()
+        .map(Msix::architecture)
+        .min()
+        .ok_or_eyre("The MSIX bundle does not contain an app")
+}
+
+/// Extracts a file so that it can be read as a ZIP file, which requires seeking. That isn't
+/// possible while decompressing.
+fn extract_to_temp_file<R: Read + Seek>(files: &mut Files<R>, position: u64) -> io::Result<File> {
+    let mut file = tempfile::tempfile()?;
+    io::copy(&mut files.read(position)?, &mut file)?;
+    Ok(file)
 }
 
 impl Installers for Nsis {
@@ -276,7 +297,7 @@ mod tests {
     use super::{
         Nsis,
         header::Compression,
-        test_installer::{TestInstaller, msix, pe},
+        test_installer::{TestInstaller, msix, msix_bundle, pe},
     };
     use crate::analysis::installers::pe::{
         IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386,
@@ -392,6 +413,44 @@ mod tests {
         assert_eq!(analyze(&installer).architecture, Architecture::X64);
     }
 
+    /// Variables are often reused, so their final values can be unrelated to the file.
+    #[test]
+    fn architecture_from_exe_named_by_variable() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.push(TestInstaller::APP_NAME);
+        installer.pop_to_0();
+        installer.extract_exe_named_by_0(&pe(IMAGE_FILE_MACHINE_AMD64));
+        installer.extract_file("Test Helper.exe", &pe(IMAGE_FILE_MACHINE_I386));
+        installer.push("vc_redist");
+        installer.pop_to_0();
+
+        assert_eq!(analyze(&installer).architecture, Architecture::X64);
+    }
+
+    #[test]
+    fn helper_named_by_variable_does_not_change_architecture() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.push("vc_redist");
+        installer.pop_to_0();
+        installer.extract_exe_named_by_0(&pe(IMAGE_FILE_MACHINE_I386));
+        installer.extract_file("TestApp.exe", &pe(IMAGE_FILE_MACHINE_AMD64));
+        installer.push(TestInstaller::APP_NAME);
+        installer.pop_to_0();
+
+        assert_eq!(analyze(&installer).architecture, Architecture::X64);
+    }
+
+    #[rstest]
+    #[case::app_first([TestInstaller::APP_NAME, "vc_redist"])]
+    #[case::app_last(["vc_redist", TestInstaller::APP_NAME])]
+    fn architecture_from_exe_extracted_with_different_names(#[case] names: [&str; 2]) {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.extract_exe_for_each_name(names, &pe(IMAGE_FILE_MACHINE_AMD64));
+        installer.extract_file("Test Helper.exe", &pe(IMAGE_FILE_MACHINE_I386));
+
+        assert_eq!(analyze(&installer).architecture, Architecture::X64);
+    }
+
     #[test]
     fn architecture_from_deleted_msix() {
         let mut installer = TestInstaller::new(Compression::Zlib, false);
@@ -458,6 +517,24 @@ mod tests {
         installer.extract_file("Microsoft.WindowsAppRuntime.msix", &msix("arm64"));
 
         assert_eq!(analyze(&installer).architecture, Architecture::X64);
+    }
+
+    /// If the bundle contains the app for several architectures, it can be installed on x86 systems
+    /// if one of them is x86.
+    #[rstest]
+    #[case::x64(&["x64"], Architecture::X64)]
+    #[case::x64_and_arm64(&["arm64", "x64"], Architecture::X64)]
+    #[case::x86_and_x64(&["x64", "x86"], Architecture::X86)]
+    fn architecture_from_msix_bundle(
+        #[case] architectures: &[&str],
+        #[case] expected: Architecture,
+        #[values("msixbundle", "appxbundle")] extension: &str,
+    ) {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.extract_file("Microsoft.VCLibs.appx", &msix("arm64"));
+        installer.extract_file(&format!("TestApp.{extension}"), &msix_bundle(architectures));
+
+        assert_eq!(analyze(&installer).architecture, expected);
     }
 
     #[test]

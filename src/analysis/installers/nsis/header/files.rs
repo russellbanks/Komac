@@ -8,6 +8,11 @@ use zerocopy::LE;
 use super::{Compression, Decoder, IS_COMPRESSED_MASK};
 use crate::read::ReadBytesExt;
 
+/// The maximum size of a file, which NSIS represents as a signed 32-bit integer.
+///
+/// <https://github.com/NSIS-Dev/nsis/blob/v311/Source/exehead/fileform.c#L373>
+const MAX_FILE_SIZE: u64 = i32::MAX as u64;
+
 /// The files stored in an NSIS installer, which come after its header.
 pub struct Files<R: Read + Seek> {
     reader: R,
@@ -50,7 +55,7 @@ impl<R: Read + Seek> Files<R> {
                 &mut io::sink(),
             )?;
             let size = decoder.read_u32::<LE>()?;
-            return Ok(decoder.take(size.into()));
+            return Ok(decoder.take(u64::from(size).min(MAX_FILE_SIZE)));
         }
 
         reader.seek(SeekFrom::Start(self.offset + position))?;
@@ -65,6 +70,30 @@ impl<R: Read + Seek> Files<R> {
         }
 
         // The size is of the compressed data, so rely on the decoder to find the end of the file
-        Ok(Decoder::new(reader, self.compression)?.take(u64::MAX))
+        Ok(Decoder::new(reader, self.compression)?.take(MAX_FILE_SIZE))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use rstest::rstest;
+
+    use super::{Compression, Files, IS_COMPRESSED_MASK};
+
+    /// A small file can be decompressed to one that would otherwise fill the disk.
+    #[rstest]
+    #[case::separate(Compression::Zlib, None, IS_COMPRESSED_MASK)]
+    #[case::solid(Compression::None, Some(0), u32::MAX)]
+    fn file_size_is_limited(
+        #[case] compression: Compression,
+        #[case] solid_header_size: Option<u64>,
+        #[case] size: u32,
+    ) {
+        let reader = Cursor::new(size.to_le_bytes());
+        let mut files = Files::new(reader, compression, 0, solid_header_size);
+
+        assert_eq!(files.read(0).unwrap().limit(), 0x7FFF_FFFF);
     }
 }

@@ -656,7 +656,8 @@ impl Entry {
                 datetime,
                 allow_ignore: _allow_ignore,
             } => {
-                let name = state.get_string(name.get());
+                let name_offset = name.get();
+                let name = state.get_string(name_offset);
                 // NSIS uses `u64::MAX` to represent no date. This is past the maximum timestamp, so it
                 // becomes `None`, as does any other date that is out of range.
                 let date = Timestamp::try_from(FileTime::new(datetime.get())).ok();
@@ -671,6 +672,7 @@ impl Entry {
                     position.get().unsigned_abs(),
                     RelativeLocation::Current,
                 );
+                state.record_extracted_name(name_offset, position.get(), name);
             }
             Self::DeleteFile { filename, flags } => {
                 let filename = state.get_string(filename.get());

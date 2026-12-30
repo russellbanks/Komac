@@ -12,6 +12,9 @@ use crate::analysis::installers::pe::IMAGE_FILE_MACHINE_I386;
 /// The value of a jump, string or flag operand that has no effect.
 const NONE: i32 = 0;
 
+/// `$0` in a string, which is the code for a variable followed by its encoded index.
+const VARIABLE_0: &[u8] = b"\x03\x80\x80";
+
 /// An NSIS installer with a single section and a 32-bit stub.
 pub struct TestInstaller {
     compression: Compression,
@@ -66,8 +69,7 @@ impl TestInstaller {
 
     /// `StrCmp $0 "string" +2` followed by `Abort`
     pub fn abort_unless_0_equals(&mut self, string: &str) {
-        // The code for a variable, followed by the encoded index of `$0`
-        let variable = self.string(b"\x03\x80\x80");
+        let variable = self.string(VARIABLE_0);
         let string = self.string(string);
         // Jump addresses are encoded as the index of the entry + 1
         let after_abort = i32::try_from(self.entries.len()).unwrap() + 3;
@@ -105,7 +107,26 @@ impl TestInstaller {
         self.extract_file_at(name, position);
     }
 
-    fn extract_file_at(&mut self, name: &str, position: i32) {
+    /// `File "/oname=$0.exe" "file"`
+    pub fn extract_exe_named_by_0(&mut self, contents: &[u8]) {
+        let position = self.add_file(contents);
+        self.extract_file_at([VARIABLE_0, b".exe"].concat(), position);
+    }
+
+    /// `${For} $0 1 2`, but with the given names: `File "/oname=$0.exe" "file"`, `${Next}`
+    pub fn extract_exe_for_each_name(&mut self, [first, second]: [&str; 2], contents: &[u8]) {
+        self.push(second);
+        self.push(first);
+        // Jump addresses are encoded as the index of the entry + 1
+        let start = i32::try_from(self.entries.len()).unwrap() + 1;
+        self.pop_to_0();
+        self.extract_exe_named_by_0(contents);
+        let variable = self.string(VARIABLE_0);
+        let second = self.string(second);
+        self.entry(26, [variable, second, NONE, start, 0, 0]);
+    }
+
+    fn extract_file_at(&mut self, name: impl AsRef<[u8]>, position: i32) {
         // A date of `u64::MAX` represents no date
         let name = self.string(name);
         self.entry(20, [0, name, position, -1, -1, 0]);
@@ -116,7 +137,7 @@ impl TestInstaller {
         // The result of the system call isn't simulated, which leaves this on the stack
         self.push("|");
         self.pop_to_0();
-        let variable = self.string(b"\x03\x80\x80");
+        let variable = self.string(VARIABLE_0);
         let zero = self.string("0");
         // Jump addresses are encoded as the index of the entry + 1
         let else_address = i32::try_from(self.entries.len()).unwrap() + 4;
@@ -305,6 +326,28 @@ pub fn pe(machine: u16) -> Vec<u8> {
     pe
 }
 
+/// Returns an MSIX bundle that contains the app for each of the given processor architectures.
+pub fn msix_bundle(architectures: &[&str]) -> Vec<u8> {
+    let packages = architectures
+        .iter()
+        .map(|architecture| (format!("TestApp_{architecture}.msix"), msix(architecture)))
+        .collect::<Vec<_>>();
+    let manifest = packages
+        .iter()
+        .map(|(name, _)| format!(r#"<Package Type="application" FileName="{name}" />"#))
+        .collect::<String>();
+    let manifest = format!(
+        r#"<Bundle><Identity Name="Test" Publisher="CN=Test" Version="1.0.0.0" />{manifest}</Bundle>"#
+    );
+
+    let mut files = vec![
+        ("AppxMetadata/AppxBundleManifest.xml", manifest.as_bytes()),
+        ("AppxSignature.p7x", b""),
+    ];
+    files.extend(packages.iter().map(|(name, package)| (&**name, &**package)));
+    zip(&files)
+}
+
 /// Returns an MSIX package with the given processor architecture.
 pub fn msix(architecture: &str) -> Vec<u8> {
     let manifest = format!(
@@ -312,12 +355,20 @@ pub fn msix(architecture: &str) -> Vec<u8> {
             <Identity Name="Test" Publisher="CN=Test" Version="1.0.0.0" ProcessorArchitecture="{architecture}" />
         </Package>"#
     );
+    zip(&[
+        ("AppxManifest.xml", manifest.as_bytes()),
+        ("AppxSignature.p7x", b""),
+    ])
+}
+
+/// Returns a ZIP archive with the given file names and contents.
+fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
 
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, contents) in [("AppxManifest.xml", &*manifest), ("AppxSignature.p7x", "")] {
+    for &(name, contents) in files {
         zip.start_file(name, options).unwrap();
-        zip.write_all(contents.as_bytes()).unwrap();
+        zip.write_all(contents).unwrap();
     }
     zip.finish().unwrap().into_inner()
 }

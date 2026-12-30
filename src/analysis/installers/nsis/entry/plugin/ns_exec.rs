@@ -87,16 +87,16 @@ fn is_process_search(command: &str) -> bool {
 }
 
 /// Returns the exit code from `else { exit 1 }` in a PowerShell command, which is used when what
-/// the command searches for was not found.
+/// the command searches for was not found. This can be negative.
 fn else_exit_code(command: &str) -> Option<&str> {
     command
-        .split(|char: char| !char.is_ascii_alphanumeric())
+        .split(|char: char| !char.is_ascii_alphanumeric() && char != '-')
         .filter(|word| !word.is_empty())
         .tuple_windows()
         .find(|(keyword, exit, code)| {
             keyword.eq_ignore_ascii_case("else")
                 && exit.eq_ignore_ascii_case("exit")
-                && code.bytes().all(|byte| byte.is_ascii_digit())
+                && code.parse::<i32>().is_ok()
         })
         .map(|(.., code)| code)
 }
@@ -121,10 +121,16 @@ fn words(command: &str) -> impl Iterator<Item = &str> + Clone {
 }
 
 /// Returns `true` if the word is the name of the program or a path to it.
+///
+/// Options can directly follow the program, such as in `findstr/i`.
 fn is_program(word: &str, name: &str) -> bool {
-    Utf8WindowsPath::new(word)
-        .file_stem()
-        .is_some_and(|stem| stem.eq_ignore_ascii_case(name))
+    let without_options = word.split_once('/').map_or(word, |(program, _)| program);
+
+    [word, without_options].into_iter().any(|program| {
+        Utf8WindowsPath::new(program)
+            .file_stem()
+            .is_some_and(|stem| stem.eq_ignore_ascii_case(name))
+    })
 }
 
 #[cfg(test)]
@@ -224,6 +230,9 @@ mod tests {
     #[case::net("cmd /c net start | findstr AppService")]
     #[case::path(r#"cmd /c sc qc App |"%SystemRoot%\System32\FIND.EXE" /I "App""#)]
     #[case::chained(r#"cmd /c net start | find "App" >NUL && exit 0 || exit 1"#)]
+    #[case::option_without_space(r#"cmd /c tasklist|findstr/i "App.exe""#)]
+    #[case::path_with_option(r"cmd /c net start | C:\Windows\System32\findstr.exe/i/c:App")]
+    #[case::path_with_forward_slashes(r#"cmd /c net start | "C:/Windows/System32/find.exe" "App""#)]
     fn finds_nothing_in_output(#[case] command: &str) {
         assert_eq!(call("Exec", &[command]), ["1"]);
     }
@@ -233,6 +242,7 @@ mod tests {
     #[case::found_is_0("if (Get-Process App) { exit 0 } else { exit 1 }", "1")]
     #[case::found_is_1("if (Get-Process App) {exit 1} else {exit 0}", "0")]
     #[case::found_is_0_uppercase("IF (Get-Process App) { EXIT 0 } ELSE { EXIT 2 }", "2")]
+    #[case::not_found_is_negative("if (Get-Process App) { exit 0 } else { exit -1 }", "-1")]
     fn uses_exit_code_for_no_running_processes(#[case] script: &str, #[case] expected: &str) {
         let command = format!(r#"powershell.exe -C "{script}""#);
 

@@ -1,4 +1,7 @@
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    iter,
+};
 
 use indicatif::HumanCount;
 use itertools::Either;
@@ -39,6 +42,9 @@ pub struct NsisState<'data> {
     pub last_used_exec_flags: ExecFlags,
     pub status_up_hack: I32<LE>,
     pub mock_caller: MockCaller,
+    /// The names of extracted files that depend on variables, by the offset of the name and the
+    /// position of the file's data.
+    extracted_names: HashMap<(i32, i32), HashSet<NsisString>>,
     version: NsisVersion,
 }
 
@@ -60,6 +66,7 @@ impl<'data> NsisState<'data> {
             last_used_exec_flags: ExecFlags::new(),
             status_up_hack: I32::ZERO,
             mock_caller: MockCaller::new(),
+            extracted_names: HashMap::new(),
             version: NsisVersion::default(),
         };
 
@@ -273,22 +280,39 @@ impl<'data> NsisState<'data> {
         value.parse_int(radix).unwrap_or_default()
     }
 
+    /// Records the name that a file was extracted with, as variables in it can change afterwards.
+    pub fn record_extracted_name(&mut self, offset: i32, position: i32, name: NsisCow) {
+        // A borrowed name doesn't have any variables, so it can be resolved at any time
+        if let NsisCow::Owned(name) = name {
+            self.extracted_names
+                .entry((offset, position))
+                .or_default()
+                .insert(name);
+        }
+    }
+
     /// Returns the name of every file that the script can extract, along with the position of its
     /// data in the installer.
     ///
     /// This includes files that were deleted afterwards and files in branches that weren't executed,
-    /// such as those for other architectures.
-    pub fn extractable_files(&self) -> impl Iterator<Item = (NsisCow<'data>, u64)> {
-        self.entries.iter().filter_map(|entry| {
-            let Entry::ExtractFile { name, position, .. } = entry else {
-                return None;
-            };
-
-            Some((
-                self.get_string(name.get()),
-                position.get().unsigned_abs().into(),
-            ))
-        })
+    /// such as those for other architectures. A file has several names if it was extracted
+    /// repeatedly with different ones.
+    pub fn extractable_files(&self) -> impl Iterator<Item = (NsisCow<'_>, u64)> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::ExtractFile { name, position, .. } => Some((name.get(), position.get())),
+                _ => None,
+            })
+            .flat_map(|(offset, position)| {
+                self.extracted_names
+                    .get(&(offset, position))
+                    .map_or_else(
+                        || Either::Left(iter::once(self.get_string(offset))),
+                        |names| Either::Right(names.iter().map(|name| name.as_nsis_str().into())),
+                    )
+                    .map(move |name| (name, position.unsigned_abs().into()))
+            })
     }
 
     /// Execute a NSIS code section.
