@@ -22,6 +22,7 @@ pub struct TestInstaller {
     strings: Vec<u8>,
     entries: Vec<[i32; 7]>,
     data: Vec<u8>,
+    code_on_init: i32,
 }
 
 impl TestInstaller {
@@ -37,6 +38,7 @@ impl TestInstaller {
             strings: vec![0],
             entries: Vec::new(),
             data: Vec::new(),
+            code_on_init: -1,
         };
         assert_eq!(installer.string(Self::APP_NAME), Self::APP_NAME_OFFSET);
         installer
@@ -74,7 +76,38 @@ impl TestInstaller {
         // Jump addresses are encoded as the index of the entry + 1
         let after_abort = i32::try_from(self.entries.len()).unwrap() + 3;
         self.entry(26, [variable, string, after_abort, NONE, 0, 0]);
+        self.abort();
+    }
+
+    /// `StrCmp $0 "string" 0 +2`
+    pub fn skip_next_entry_unless_0_equals(&mut self, string: &str) {
+        let variable = self.string(VARIABLE_0);
+        let string = self.string(string);
+        // Jump addresses are encoded as the index of the entry + 1
+        let address = i32::try_from(self.entries.len()).unwrap() + 3;
+        self.entry(26, [variable, string, NONE, address, 0, 0]);
+    }
+
+    /// `Abort`
+    pub fn abort(&mut self) {
         self.entry(3, [NONE; 6]);
+    }
+
+    /// `Quit`
+    pub fn quit(&mut self) {
+        self.entry(4, [NONE; 6]);
+    }
+
+    /// `Call`, with the section's code as the function.
+    pub fn call_section(&mut self) {
+        // Addresses are encoded as the index of the entry + 1
+        self.entry(5, [1, 0, 0, 0, 0, 0]);
+    }
+
+    /// Ends the section and starts `Function .onInit`, which is executed before it.
+    pub fn start_on_init(&mut self) {
+        self.entry(1, [NONE; 6]);
+        self.code_on_init = i32::try_from(self.entries.len()).unwrap();
     }
 
     /// `CallInstDLL "$PLUGINSDIR\dll" function`
@@ -273,7 +306,7 @@ impl TestInstaller {
         }
 
         let mut fields = [NONE; 58];
-        fields[CODE_ON_INIT] = -1;
+        fields[CODE_ON_INIT] = self.code_on_init;
         fields[CODE_ON_INST_SUCCESS] = -1;
         header.extend(fields.into_iter().flat_map(i32::to_le_bytes));
 

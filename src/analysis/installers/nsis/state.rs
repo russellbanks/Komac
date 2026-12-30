@@ -31,6 +31,11 @@ const MAX_EXECUTED_ENTRIES: usize = 1 << 20;
 /// of it (such as the iterations of a loop) are no longer logged.
 const MAX_LOGGED_EXECUTIONS: u16 = 3;
 
+/// The maximum number of functions that can be called from within each other before it is
+/// considered to be an infinite loop. Each one uses some of the stack, which would otherwise
+/// overflow.
+const MAX_CALL_DEPTH: usize = 16;
+
 pub struct NsisState<'data> {
     pub str_block: &'data [u8],
     entries: &'data [Entry],
@@ -47,6 +52,8 @@ pub struct NsisState<'data> {
     /// The names of extracted files that depend on variables, by the offset of the name and the
     /// position of the file's data.
     extracted_names: HashMap<(i32, i32), IndexSet<NsisString>>,
+    /// The number of functions that are currently being executed.
+    call_depth: usize,
     version: NsisVersion,
 }
 
@@ -80,6 +87,7 @@ impl<'data> NsisState<'data> {
             mock_caller: MockCaller::new(),
             commands: Commands::default(),
             extracted_names: HashMap::new(),
+            call_depth: 0,
             version: NsisVersion::default(),
         };
 
@@ -354,6 +362,26 @@ impl<'data> NsisState<'data> {
         })
     }
 
+    /// Executes an entry, and the function that it calls if it is [`Entry::Call`].
+    ///
+    /// The function isn't called by [`Entry::execute`], as that uses a lot more of the stack.
+    fn execute_entry(&mut self, entry: Entry) -> Result<i32, EntryError> {
+        let next_address = entry.execute(self)?;
+
+        if let Entry::Call { address } = entry {
+            if self.call_depth == MAX_CALL_DEPTH {
+                return Err(EntryError::InfiniteLoop);
+            }
+
+            self.call_depth += 1;
+            let result = self.execute_code_segment(self.resolve_address(address.get()) - 1);
+            self.call_depth -= 1;
+            result?;
+        }
+
+        Ok(next_address)
+    }
+
     /// Execute a NSIS code section.
     ///
     /// <https://github.com/NSIS-Dev/nsis/blob/v311/Source/exehead/exec.c#L79>
@@ -388,7 +416,9 @@ impl<'data> NsisState<'data> {
 
             let address = if suppress_logs {
                 suppressed_entries += 1;
-                tracing::subscriber::with_default(NoSubscriber::new(), || entry.execute(self))?
+                tracing::subscriber::with_default(NoSubscriber::new(), || {
+                    self.execute_entry(entry)
+                })?
             } else {
                 if suppressed_entries != 0 {
                     debug!(
@@ -401,7 +431,7 @@ impl<'data> NsisState<'data> {
                 let span = debug_span!("", "{}", index + 1);
                 let _enter = span.enter();
 
-                entry.execute(self)?
+                self.execute_entry(entry)?
             };
 
             if matches!(entry, Entry::Return | Entry::Quit) {

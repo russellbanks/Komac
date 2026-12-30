@@ -86,7 +86,7 @@ impl Nsis {
 
         debug!(?header);
 
-        let Simulation { state, errors } =
+        let Simulation { state, errors, .. } =
             Simulation::new(&decompressed_data, &header, manifest.as_deref())?;
 
         for invalid_entry in errors {
@@ -137,13 +137,14 @@ impl Nsis {
 ///
 /// This is read from the executable, MSIX package or MSIX bundle whose name is the most similar to
 /// the app's name. Several files have the same name if the app is included for different
-/// architectures, in which case this is the one that can be installed on the most systems.
+/// architectures, in which case this is the one that can be installed on the most systems. If only
+/// some of their names have an architecture, those are ignored, as they could be helpers.
 fn payload_architecture<R: Read + Seek>(
     state: &NsisState,
     mut files: Files<R>,
 ) -> Option<Architecture> {
     let app_name = state.get_string(state.language_table.name_offset()?);
-    let app_name = comparable_name(&app_name.to_string_lossy());
+    let (app_name, _) = comparable_name(&app_name.to_string_lossy());
 
     let mut candidates = state
         .extractable_files()
@@ -166,10 +167,10 @@ fn payload_architecture<R: Read + Seek>(
             } else {
                 return None;
             };
-            let name = comparable_name(name.file_stem()?);
+            let (name, has_architecture) = comparable_name(name.file_stem()?);
             let distance = levenshtein(&name, &app_name);
             Some((
-                (is_name_uncertain, distance),
+                (is_name_uncertain, distance, has_architecture),
                 name,
                 position,
                 read_architecture,
@@ -194,29 +195,34 @@ fn payload_architecture<R: Read + Seek>(
         .min()
 }
 
-/// Returns the name of an app or file without any separators or architectures, so that it is the
-/// same for `Test App`, `TestApp-x64` and `TestApp_ia32`.
-fn comparable_name(name: &str) -> String {
+/// Returns the lowercase name of an app or file without any separators or architectures, so that it
+/// is the same for `Test App`, `TestApp-x64` and `testapp_ia32`. Also returns whether it had an
+/// architecture.
+fn comparable_name(name: &str) -> (String, bool) {
     /// Architectures that can be at the end of a word, with those that end with another one first.
-    const ARCHITECTURES: [&str; 13] = [
+    const ARCHITECTURES: [&str; 15] = [
         "aarch64", "arm64", "amd64", "win64", "win32", "ia32", "i386", "i686", "x64", "x86", "x32",
-        "64", "32",
+        "64bit", "32bit", "64", "32",
     ];
 
-    name.split(|char: char| !char.is_alphanumeric())
-        // This is also the end of other words, such as alarm
-        .filter(|word| !word.eq_ignore_ascii_case("arm"))
+    let mut has_architecture = false;
+    let name = name
+        .to_lowercase()
+        .split(|char: char| !char.is_alphanumeric())
         .map(|word| {
-            ARCHITECTURES
-                .iter()
-                .find_map(|architecture| {
-                    let index = word.len().checked_sub(architecture.len())?;
-                    let (start, end) = word.split_at_checked(index)?;
-                    end.eq_ignore_ascii_case(architecture).then_some(start)
-                })
-                .unwrap_or(word)
+            // `arm` is also the end of other words, such as alarm
+            let without_architecture = if word == "arm" {
+                Some("")
+            } else {
+                ARCHITECTURES
+                    .iter()
+                    .find_map(|architecture| word.strip_suffix(architecture))
+            };
+            has_architecture |= without_architecture.is_some();
+            without_architecture.unwrap_or(word)
         })
-        .collect()
+        .collect();
+    (name, has_architecture)
 }
 
 fn exe_architecture<R: Read + Seek>(files: &mut Files<R>, position: u64) -> Result<Architecture> {
@@ -458,6 +464,8 @@ mod tests {
     #[case::similar("TestApp_x86_64", "TestApp_x86")]
     #[case::without_separator("TestAppX64", "TestAppX86")]
     #[case::bits("TestApp64", "TestApp32")]
+    #[case::bits_with_unit("TestApp_64bit", "TestApp_32bit")]
+    #[case::different_cases("TestApp-x64", "testapp-X86")]
     #[case::only_one("Test App (64-bit)", "Test App")]
     #[case::directory(r"amd64\TestApp.amd64", r"i386\TestApp.i386")]
     fn architecture_from_files_named_by_architecture(
@@ -475,6 +483,37 @@ mod tests {
         }
 
         assert_eq!(analyze(&installer).architecture, Architecture::X86);
+    }
+
+    /// File names aren't case-sensitive on Windows.
+    #[test]
+    fn architecture_from_exe_in_different_case() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.extract_file("TestUI.exe", &pe(IMAGE_FILE_MACHINE_I386));
+        installer.extract_file("TESTAPP.exe", &pe(IMAGE_FILE_MACHINE_AMD64));
+
+        assert_eq!(analyze(&installer).architecture, Architecture::X64);
+    }
+
+    /// An x64 app can include a helper for 32-bit processes.
+    #[rstest]
+    fn helper_named_after_app_does_not_change_architecture(
+        #[values("TestApp32.exe", "TestApp_x86.exe")] helper: &str,
+        #[values(false, true)] is_helper_first: bool,
+    ) {
+        let mut files = [
+            ("TestApp.exe", IMAGE_FILE_MACHINE_AMD64),
+            (helper, IMAGE_FILE_MACHINE_I386),
+        ];
+        if is_helper_first {
+            files.reverse();
+        }
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        for (name, machine) in files {
+            installer.extract_file(name, &pe(machine));
+        }
+
+        assert_eq!(analyze(&installer).architecture, Architecture::X64);
     }
 
     /// Neither name is similar to `Test App`, but they aren't builds of the same app.

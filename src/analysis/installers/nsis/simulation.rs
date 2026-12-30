@@ -18,6 +18,8 @@ pub struct Simulation<'data> {
     pub state: NsisState<'data>,
     /// The errors that stopped a callback or section.
     pub errors: Vec<EntryError>,
+    /// Whether the installer quit without registering the app, after running a command.
+    quit_early: bool,
 }
 
 impl<'data> Simulation<'data> {
@@ -68,11 +70,21 @@ impl<'data> Simulation<'data> {
         let mut state = NsisState::new(data, header, manifest)?;
         state.commands = commands;
         let mut errors = Vec::new();
+        let mut quit_early = false;
+
+        // If no commands were run, their exit codes can't have caused the installer to quit
+        let is_early = |state: &NsisState| {
+            state.registry.display_name().is_none() && !state.commands.is_empty()
+        };
 
         // https://nsis.sourceforge.io/Reference/.onInit
         if header.code_on_init() != -1 {
             debug!("Simulating code execution for .onInit callback");
-            errors.extend(state.execute_code_segment(header.code_on_init()).err());
+            match state.execute_code_segment(header.code_on_init()) {
+                Ok(Entry::Quit) => quit_early = is_early(&state),
+                Err(error) => errors.push(error),
+                _ => {}
+            }
         }
 
         for (index, section) in header.blocks().sections(data).enumerate() {
@@ -81,7 +93,10 @@ impl<'data> Simulation<'data> {
                 state.get_string(section.name_offset())
             );
             match state.execute_code_segment(section.code_offset()) {
-                Ok(Entry::Quit) => break,
+                Ok(Entry::Quit) => {
+                    quit_early |= is_early(&state);
+                    break;
+                }
                 Err(error) => errors.push(error),
                 _ => {}
             }
@@ -98,18 +113,22 @@ impl<'data> Simulation<'data> {
             );
         }
 
-        Ok(Self { state, errors })
+        Ok(Self {
+            state,
+            errors,
+            quit_early,
+        })
     }
 
-    /// Returns whether the installer registered the app, and whether it did so without any errors.
+    /// Returns whether the installer registered the app, and whether it didn't stop early.
     fn progress(&self) -> (bool, bool) {
         (
             self.state.registry.display_name().is_some(),
-            self.errors.is_empty(),
+            self.errors.is_empty() && !self.quit_early,
         )
     }
 
-    /// Returns `true` if the installer registered the app without any errors.
+    /// Returns `true` if the installer registered the app without stopping early.
     fn is_complete(&self) -> bool {
         self.progress() == (true, true)
     }
@@ -117,7 +136,7 @@ impl<'data> Simulation<'data> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::{collections::BTreeSet, thread};
 
     use rstest::rstest;
 
@@ -142,6 +161,23 @@ mod tests {
         installer.abort_unless_0_equals(exit_code);
     }
 
+    /// Runs a command and quits if it has the exit code.
+    fn quit_if_command_returns(installer: &mut TestInstaller, command: &str, exit_code: &str) {
+        installer.push(command);
+        installer.call_plugin("nsExec.dll", "Exec");
+        installer.pop_to_0();
+        installer.skip_next_entry_unless_0_equals(exit_code);
+        installer.quit();
+    }
+
+    fn has_publisher(simulation: &Simulation) -> bool {
+        simulation
+            .state
+            .registry
+            .get_value_by_name("Publisher")
+            .is_some()
+    }
+
     /// Errors from simulations with the wrong exit codes would otherwise be shown to the user.
     #[rstest]
     #[case::succeeds("0")]
@@ -161,9 +197,104 @@ mod tests {
         check_command(&mut installer, "setup.exe", "1");
         installer.write_registry_string("Publisher", "Test");
 
-        assert!(simulate(&installer, |best| {
-            best.state.registry.get_value_by_name("Publisher").is_some()
-        }));
+        assert!(simulate(&installer, has_publisher));
+    }
+
+    /// Sections are simulated even if `.onInit` quits, so the app can still be registered.
+    #[test]
+    fn retries_if_on_init_quits() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.write_registry_string("DisplayName", TestInstaller::APP_NAME);
+        installer.start_on_init();
+        quit_if_command_returns(&mut installer, "tasklist.exe", "0");
+        installer.write_registry_string("Publisher", "Test");
+
+        assert!(simulate(&installer, has_publisher));
+    }
+
+    /// Exit codes can't change whether `.onInit` quits if it doesn't run any commands.
+    #[test]
+    fn does_not_retry_if_on_init_quits_without_running_commands() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.push("setup.exe");
+        installer.call_plugin("nsExec.dll", "Exec");
+        installer.write_registry_string("DisplayName", TestInstaller::APP_NAME);
+        installer.start_on_init();
+        installer.quit();
+
+        simulate(&installer, |best| assert!(best.is_complete()));
+    }
+
+    #[test]
+    fn retries_if_section_quits_without_registering_app() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        quit_if_command_returns(&mut installer, "tasklist.exe", "0");
+        installer.write_registry_string("Publisher", "Test");
+
+        assert!(simulate(&installer, has_publisher));
+    }
+
+    /// Quitting isn't an error, but it isn't better than getting further and aborting.
+    #[test]
+    fn aborting_simulation_is_not_replaced_by_one_that_quits() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        quit_if_command_returns(&mut installer, "setup.exe", "1");
+        installer.write_registry_string("Publisher", "Test");
+        installer.abort();
+
+        assert!(simulate(&installer, has_publisher));
+    }
+
+    /// An installer can quit once it has finished, which would otherwise be retried until it fails.
+    #[test]
+    fn does_not_retry_if_section_quits_after_registering_app() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.write_registry_string("DisplayName", TestInstaller::APP_NAME);
+        quit_if_command_returns(&mut installer, "setup.exe", "0");
+        installer.write_registry_string("Publisher", "Test");
+
+        assert!(!simulate(&installer, has_publisher));
+    }
+
+    /// A function can check for a running app again until it is closed.
+    #[test]
+    fn retries_if_function_keeps_calling_itself() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.push("tasklist.exe");
+        installer.call_plugin("nsExec.dll", "Exec");
+        installer.pop_to_0();
+        installer.skip_next_entry_unless_0_equals("0");
+        installer.call_section();
+        installer.write_registry_string("DisplayName", TestInstaller::APP_NAME);
+
+        assert_eq!(simulate(&installer, |best| best.errors.clone()), []);
+    }
+
+    /// The main thread has a stack of 1 MiB on Windows, which is smaller than that of a test.
+    #[test]
+    fn function_that_always_calls_itself_is_an_infinite_loop() {
+        let simulate = || {
+            let mut installer = TestInstaller::new(Compression::Zlib, false);
+            installer.call_section();
+            simulate(&installer, |best| best.errors.clone())
+        };
+        let thread = thread::Builder::new().stack_size(1 << 19);
+
+        assert_eq!(
+            thread.spawn(simulate).unwrap().join().unwrap(),
+            [EntryError::InfiniteLoop]
+        );
+    }
+
+    #[test]
+    fn function_can_be_called_repeatedly() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.start_on_init();
+        for _ in 0..1000 {
+            installer.call_section();
+        }
+
+        assert_eq!(simulate(&installer, |best| best.errors.clone()), []);
     }
 
     /// Only the commands that have to fail should, as others can change what is installed.

@@ -78,11 +78,13 @@ mod tests {
         test_installer::TestInstaller,
     };
 
-    #[test]
-    fn calls_mocked_function_from_the_stack() {
+    #[rstest]
+    #[case::output_last(r#"Kernel32::SetEnvironmentVariable(t, t)i ("foo", "bar").r0"#)]
+    #[case::output_first(r#"Kernel32::SetEnvironmentVariable(t, t)i.r0 ("foo", "bar")"#)]
+    fn calls_mocked_function_from_the_stack(#[case] call: &str) {
         let mut installer = TestInstaller::new(Compression::Zlib, false);
         installer.push("unrelated");
-        installer.push(r#"Kernel32::SetEnvironmentVariable(t, t)i ("foo", "bar").r0"#);
+        installer.push(call);
         installer.call_plugin("System.dll", "Call");
 
         let data = installer.header();

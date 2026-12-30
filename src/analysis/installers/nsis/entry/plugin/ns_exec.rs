@@ -48,8 +48,8 @@ pub fn call(function: NsisStr, state: &mut NsisState) {
 pub struct Commands {
     /// The commands that are assumed to fail.
     failing: BTreeSet<String>,
-    /// The commands that were run and assumed to succeed.
-    successful: IndexSet<String>,
+    /// The commands that were run.
+    run: IndexSet<String>,
 }
 
 impl Commands {
@@ -58,29 +58,40 @@ impl Commands {
     pub fn with_failing(failing: BTreeSet<String>) -> Self {
         Self {
             failing,
-            successful: IndexSet::new(),
+            run: IndexSet::new(),
         }
     }
 
     /// Returns the exit code of the command.
     fn run(&mut self, command: String) -> &'static str {
-        if self.failing.contains(&command) {
+        let exit_code = if self.failing.contains(&command) {
             "1"
         } else {
-            self.successful.insert(command);
             "0"
-        }
+        };
+        self.run.insert(command);
+        exit_code
+    }
+
+    /// Returns `true` if no commands were run.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.run.is_empty()
     }
 
     /// Returns each set of failing commands that also includes one of the commands that succeeded.
     ///
     /// This starts with the last command, as it is the most likely to have stopped the installer.
     pub fn retries(&self) -> impl Iterator<Item = BTreeSet<String>> {
-        self.successful.iter().rev().map(|command| {
-            let mut failing = self.failing.clone();
-            failing.insert(command.clone());
-            failing
-        })
+        self.run
+            .iter()
+            .rev()
+            .filter(|&command| !self.failing.contains(command))
+            .map(|command| {
+                let mut failing = self.failing.clone();
+                failing.insert(command.clone());
+                failing
+            })
     }
 }
 

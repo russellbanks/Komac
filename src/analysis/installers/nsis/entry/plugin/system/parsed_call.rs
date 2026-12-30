@@ -27,7 +27,7 @@ impl<'a> ParsedCall<'a> {
 
         let rest = rest.trim_start();
         let type_end = rest
-            .find(|c: char| c.is_whitespace() || c == '(' || c == '.')
+            .find(|c: char| c.is_whitespace() || c == '(')
             .unwrap_or(rest.len());
 
         let return_type = &rest[..type_end];

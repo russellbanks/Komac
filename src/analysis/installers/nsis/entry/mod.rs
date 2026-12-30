@@ -442,9 +442,7 @@ impl Entry {
                 debug!("Quit");
             }
             Self::Call { address } => {
-                let resolved_address = state.resolve_address(address.get()) - 1;
-                debug!("Call {resolved_address}");
-                state.execute_code_segment(resolved_address)?;
+                debug!("Call {}", state.resolve_address(address.get()) - 1);
             }
             Self::UpdateText { update_str, .. } => {
                 debug!("DetailPrint: {}", state.get_string(update_str.get()));
