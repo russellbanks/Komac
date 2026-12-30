@@ -1,6 +1,7 @@
 mod ns_exec;
 mod system;
 
+pub use ns_exec::Commands;
 pub use system::MockCaller;
 
 use crate::analysis::installers::nsis::{state::NsisState, strings::NsisStr};

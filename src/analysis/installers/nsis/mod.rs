@@ -6,10 +6,11 @@ mod header;
 mod language;
 mod registry;
 mod section;
+mod simulation;
 mod state;
 mod strings;
 #[cfg(test)]
-mod test_installer;
+pub(super) mod test_installer;
 mod variables;
 mod version;
 
@@ -25,7 +26,8 @@ pub use error::NsisError;
 use itertools::Itertools;
 use msi::LanguageId;
 use registry::Registry;
-use state::NsisState;
+use simulation::Simulation;
+use state::{ExtractableFile, NsisState};
 use strsim::levenshtein;
 use tracing::{debug, error, warn};
 use typed_path::{Utf8Component, Utf8WindowsPath, Utf8WindowsPathBuf};
@@ -42,7 +44,6 @@ use super::{
     super::extensions::{APPX, APPX_BUNDLE, EXE, MSIX, MSIX_BUNDLE},
     msix_family::{Msix, bundle::MsixBundle},
     nsis::{
-        entry::{Entry, EntryError},
         file_system::FsEntry,
         first_header::FirstHeader,
         header::{Decompressed, Files, Header},
@@ -85,35 +86,11 @@ impl Nsis {
 
         debug!(?header);
 
-        let mut state = NsisState::new(&decompressed_data, &header, manifest.as_deref())?;
+        let Simulation { state, errors } =
+            Simulation::new(&decompressed_data, &header, manifest.as_deref())?;
 
-        // https://nsis.sourceforge.io/Reference/.onInit
-        if header.code_on_init() != -1 {
-            debug!("Simulating code execution for .onInit callback");
-            if let Err(invalid_entry) = state.execute_code_segment(header.code_on_init()) {
-                error!(%invalid_entry);
-            }
-        }
-
-        for (index, section) in header.blocks().sections(&decompressed_data).enumerate() {
-            debug!(
-                r#"Simulating code execution for section {index} "{}""#,
-                state.get_string(section.name_offset())
-            );
-            match state.execute_code_segment(section.code_offset()) {
-                Ok(Entry::Quit) => break,
-                Err(invalid_entry) => error!(%invalid_entry),
-                _ => {}
-            }
-        }
-
-        // https://nsis.sourceforge.io/Reference/.onInstSuccess
-        if header.code_on_inst_success() != -1 {
-            debug!("Simulating code execution for .onInstSuccess callback");
-            match state.execute_code_segment(header.code_on_inst_success()) {
-                Err(EntryError::Abort { .. }) | Ok(..) => {}
-                Err(invalid_entry) => error!(%invalid_entry),
-            }
+        for invalid_entry in errors {
+            error!(%invalid_entry);
         }
 
         let mut architecture =
@@ -152,27 +129,30 @@ impl Nsis {
     }
 
     pub fn display_name(&self) -> Option<&registry::Value> {
-        const DISPLAY_NAME: &str = "DisplayName";
-
-        self.registry.get_value_by_name(DISPLAY_NAME)
+        self.registry.display_name()
     }
 }
 
 /// Returns the architecture of the app that the installer extracts.
 ///
 /// This is read from the executable, MSIX package or MSIX bundle whose name is the most similar to
-/// the app's name. Several files are equally similar if the app is included for different
+/// the app's name. Several files have the same name if the app is included for different
 /// architectures, in which case this is the one that can be installed on the most systems.
 fn payload_architecture<R: Read + Seek>(
     state: &NsisState,
     mut files: Files<R>,
 ) -> Option<Architecture> {
     let app_name = state.get_string(state.language_table.name_offset()?);
-    let app_name = app_name.to_string_lossy();
+    let app_name = comparable_name(&app_name.to_string_lossy());
 
-    state
+    let mut candidates = state
         .extractable_files()
-        .filter_map(|(name, position)| {
+        .filter_map(|file| {
+            let ExtractableFile {
+                name,
+                position,
+                is_name_uncertain,
+            } = file;
             let name = name.to_string_lossy();
             let name = Utf8WindowsPath::new(&*name);
             let extension = name.extension()?;
@@ -186,13 +166,25 @@ fn payload_architecture<R: Read + Seek>(
             } else {
                 return None;
             };
-            let distance = levenshtein(name.file_stem()?, &app_name);
-            Some((distance, position, read_architecture))
+            let name = comparable_name(name.file_stem()?);
+            let distance = levenshtein(&name, &app_name);
+            Some((
+                (is_name_uncertain, distance),
+                name,
+                position,
+                read_architecture,
+            ))
         })
-        .min_set_by_key(|&(distance, ..)| distance)
+        .min_set_by_key(|&(similarity, ..)| similarity);
+
+    // Files can be equally similar without being the same app, especially if they aren't similar
+    let name = candidates.first().map(|(_, name, ..)| name.clone())?;
+    candidates.retain(|(_, other, ..)| *other == name);
+
+    candidates
         .into_iter()
-        .unique_by(|&(_, position, _)| position)
-        .filter_map(|(_, position, read_architecture)| {
+        .unique_by(|&(.., position, _)| position)
+        .filter_map(|(.., position, read_architecture)| {
             read_architecture(&mut files, position)
                 .inspect_err(|error| warn!("Failed to read the architecture of the app: {error}"))
                 .ok()
@@ -200,6 +192,31 @@ fn payload_architecture<R: Read + Seek>(
         // Architectures are ordered from x86, which can also be installed on x64 and ARM64 systems,
         // to neutral, which isn't specific to the app if there are others
         .min()
+}
+
+/// Returns the name of an app or file without any separators or architectures, so that it is the
+/// same for `Test App`, `TestApp-x64` and `TestApp_ia32`.
+fn comparable_name(name: &str) -> String {
+    /// Architectures that can be at the end of a word, with those that end with another one first.
+    const ARCHITECTURES: [&str; 13] = [
+        "aarch64", "arm64", "amd64", "win64", "win32", "ia32", "i386", "i686", "x64", "x86", "x32",
+        "64", "32",
+    ];
+
+    name.split(|char: char| !char.is_alphanumeric())
+        // This is also the end of other words, such as alarm
+        .filter(|word| !word.eq_ignore_ascii_case("arm"))
+        .map(|word| {
+            ARCHITECTURES
+                .iter()
+                .find_map(|architecture| {
+                    let index = word.len().checked_sub(architecture.len())?;
+                    let (start, end) = word.split_at_checked(index)?;
+                    end.eq_ignore_ascii_case(architecture).then_some(start)
+                })
+                .unwrap_or(word)
+        })
+        .collect()
 }
 
 fn exe_architecture<R: Read + Seek>(files: &mut Files<R>, position: u64) -> Result<Architecture> {
@@ -297,7 +314,9 @@ mod tests {
     use super::{
         Nsis,
         header::Compression,
-        test_installer::{TestInstaller, msix, msix_bundle, pe},
+        test_installer::{
+            TestInstaller, VARIABLE_0, msix, msix_bundle, msix_without_architecture, pe,
+        },
     };
     use crate::analysis::installers::pe::{
         IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386,
@@ -326,6 +345,57 @@ mod tests {
             nsis.display_name().map(ToString::to_string).as_deref(),
             Some(TestInstaller::APP_NAME)
         );
+    }
+
+    /// Installers check the exit codes of commands, but what a command does isn't known. An exit code
+    /// of `0` can mean that it succeeded, or that the app is already running or installed.
+    #[rstest]
+    #[case::succeeds(&[("powershell.exe -File install.ps1", "0")])]
+    #[case::finds_nothing(&[(r#"cmd /c tasklist | find "App.exe""#, "1")])]
+    #[case::first_fails(&[("first.exe", "1"), ("second.exe", "0")])]
+    #[case::second_fails(&[("first.exe", "0"), ("second.exe", "1")])]
+    #[case::both_fail(&[("first.exe", "1"), ("second.exe", "1")])]
+    #[case::several_fail(&[("a.exe", "0"), ("b.exe", "1"), ("c.exe", "0"), ("d.exe", "1"), ("e.exe", "1")])]
+    fn continues_with_either_exit_code(
+        #[case] commands: &[(&str, &str)],
+        #[values(false, true)] is_checked_after_all: bool,
+    ) {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        for &(command, exit_code) in commands {
+            installer.push(command);
+            installer.call_plugin("nsExec.dll", "Exec");
+            if !is_checked_after_all {
+                installer.pop_to_0();
+                installer.abort_unless_0_equals(exit_code);
+            }
+        }
+        if is_checked_after_all {
+            for (_, exit_code) in commands.iter().rev() {
+                installer.pop_to_0();
+                installer.abort_unless_0_equals(exit_code);
+            }
+        }
+        installer.write_registry_string("DisplayName", TestInstaller::APP_NAME);
+
+        assert!(analyze(&installer).display_name().is_some());
+    }
+
+    #[test]
+    fn stops_trying_exit_codes() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.extract_file("Test App.exe", &pe(IMAGE_FILE_MACHINE_AMD64));
+        for index in 0..100 {
+            installer.push(&format!("{index}.exe"));
+            installer.call_plugin("nsExec.dll", "Exec");
+        }
+        installer.pop_to_0();
+        installer.abort_unless_0_equals("unknown");
+        installer.write_registry_string("DisplayName", TestInstaller::APP_NAME);
+
+        let nsis = analyze(&installer);
+
+        assert!(nsis.display_name().is_none());
+        assert_eq!(nsis.architecture, Architecture::X64);
     }
 
     #[rstest]
@@ -383,18 +453,91 @@ mod tests {
     }
 
     #[rstest]
-    #[case::exe("exe", &pe(IMAGE_FILE_MACHINE_AMD64), &pe(IMAGE_FILE_MACHINE_I386))]
-    #[case::msix("msix", &msix("x64"), &msix("x86"))]
+    #[case::same_length("TestApp_x64", "TestApp_x86")]
+    #[case::different_lengths("TestApp-x64", "TestApp-ia32")]
+    #[case::similar("TestApp_x86_64", "TestApp_x86")]
+    #[case::without_separator("TestAppX64", "TestAppX86")]
+    #[case::bits("TestApp64", "TestApp32")]
+    #[case::only_one("Test App (64-bit)", "Test App")]
+    #[case::directory(r"amd64\TestApp.amd64", r"i386\TestApp.i386")]
     fn architecture_from_files_named_by_architecture(
-        #[case] extension: &str,
-        #[case] x64: &[u8],
-        #[case] x86: &[u8],
+        #[case] x64: &str,
+        #[case] x86: &str,
+        #[values(false, true)] is_msix: bool,
     ) {
         let mut installer = TestInstaller::new(Compression::Zlib, false);
-        installer.extract_file(&format!("TestApp_x64.{extension}"), x64);
-        installer.extract_file(&format!("TestApp_x86.{extension}"), x86);
+        if is_msix {
+            installer.extract_file(&format!("{x64}.msix"), &msix("x64"));
+            installer.extract_file(&format!("{x86}.msix"), &msix("x86"));
+        } else {
+            installer.extract_file(&format!("{x64}.exe"), &pe(IMAGE_FILE_MACHINE_AMD64));
+            installer.extract_file(&format!("{x86}.exe"), &pe(IMAGE_FILE_MACHINE_I386));
+        }
 
         assert_eq!(analyze(&installer).architecture, Architecture::X86);
+    }
+
+    /// Neither name is similar to `Test App`, but they aren't builds of the same app.
+    #[test]
+    fn unrelated_exe_does_not_change_architecture() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.extract_file("qz.exe", &pe(IMAGE_FILE_MACHINE_AMD64));
+        installer.extract_file("7z.exe", &pe(IMAGE_FILE_MACHINE_I386));
+
+        assert_eq!(analyze(&installer).architecture, Architecture::X64);
+    }
+
+    /// The name of a file that wasn't extracted isn't known if it's a variable.
+    #[test]
+    fn helper_that_was_not_extracted_does_not_change_architecture() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.skip_next_entry();
+        installer.extract_exe_named_by_0(&pe(IMAGE_FILE_MACHINE_I386));
+        installer.extract_file("TestApp.exe", &pe(IMAGE_FILE_MACHINE_AMD64));
+        installer.push(TestInstaller::APP_NAME);
+        installer.pop_to_0();
+
+        assert_eq!(analyze(&installer).architecture, Architecture::X64);
+    }
+
+    #[test]
+    fn architecture_from_only_exe_that_was_not_extracted() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.push("setup");
+        installer.pop_to_0();
+        installer.skip_next_entry();
+        installer.extract_exe_named_by_0(&pe(IMAGE_FILE_MACHINE_AMD64));
+
+        assert_eq!(analyze(&installer).architecture, Architecture::X64);
+    }
+
+    #[test]
+    fn architecture_from_exes_in_variable_directory() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.extract_file_if_running_x64(
+            &*[VARIABLE_0, br"\Test App.exe"].concat(),
+            &pe(IMAGE_FILE_MACHINE_AMD64),
+            &pe(IMAGE_FILE_MACHINE_I386),
+        );
+
+        assert_eq!(analyze(&installer).architecture, Architecture::X86);
+    }
+
+    /// An MSIX package without an architecture doesn't contain any executable code.
+    #[rstest]
+    #[case::with_exe(Some(IMAGE_FILE_MACHINE_AMD64), Architecture::X64)]
+    #[case::without_exe(None, Architecture::Neutral)]
+    fn msix_without_architecture_is_neutral(
+        #[case] exe: Option<u16>,
+        #[case] expected: Architecture,
+    ) {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.extract_file("TestApp.msix", &msix_without_architecture());
+        if let Some(machine) = exe {
+            installer.extract_file("TestApp.exe", &pe(machine));
+        }
+
+        assert_eq!(analyze(&installer).architecture, expected);
     }
 
     #[rstest]

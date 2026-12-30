@@ -6,9 +6,12 @@ use super::{Call, ParsedCall};
 
 /// A mock [`Kernel32`] module.
 ///
-/// Currently, only [`SetEnvironmentVariable`] is implemented.
+/// Currently, only [`SetEnvironmentVariable`], [`IsWow64Process`] and [`IsWow64Process2`] are
+/// implemented. Windows is assumed to be x64.
 ///
 /// [`SetEnvironmentVariable`]: Self::set_environment_variable
+/// [`IsWow64Process`]: https://learn.microsoft.com/windows/win32/api/wow64apiset/nf-wow64apiset-iswow64process
+/// [`IsWow64Process2`]: https://learn.microsoft.com/windows/win32/api/wow64apiset/nf-wow64apiset-iswow64process2
 #[derive(Clone, Debug)]
 pub struct Kernel32 {
     environment_variables: IndexMap<String, String>,
@@ -52,16 +55,19 @@ impl Kernel32 {
 }
 
 impl Call for Kernel32 {
-    fn call(&mut self, call: &ParsedCall) -> bool {
+    fn call(&mut self, call: &ParsedCall) -> Option<&'static str> {
         match call.function() {
             "SetEnvironmentVariable" => {
-                self.set_environment_variable(
-                    call.arguments()[0],
-                    call.arguments().get(1).copied(),
-                );
-                true
+                if let [name, value @ ..] = call.arguments() {
+                    self.set_environment_variable(*name, value.first().copied());
+                }
+                None
             }
-            _ => false,
+            // `GetCurrentProcess` isn't implemented, so the process isn't on the stack
+            "IsWow64Process" => call.is_stack_output(1).then_some("1"),
+            // The machine type of the process, which is `IMAGE_FILE_MACHINE_I386`
+            "IsWow64Process2" => call.is_stack_output(1).then_some("332"),
+            _ => None,
         }
     }
 }

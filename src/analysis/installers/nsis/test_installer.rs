@@ -13,7 +13,7 @@ use crate::analysis::installers::pe::IMAGE_FILE_MACHINE_I386;
 const NONE: i32 = 0;
 
 /// `$0` in a string, which is the code for a variable followed by its encoded index.
-const VARIABLE_0: &[u8] = b"\x03\x80\x80";
+pub const VARIABLE_0: &[u8] = b"\x03\x80\x80";
 
 /// An NSIS installer with a single section and a 32-bit stub.
 pub struct TestInstaller {
@@ -133,7 +133,12 @@ impl TestInstaller {
     }
 
     /// `${If} ${RunningX64}`, `File "x64\name"`, `${Else}`, `File "x86\name"`, `${EndIf}`
-    pub fn extract_file_if_running_x64(&mut self, name: &str, x64: &[u8], x86: &[u8]) {
+    pub fn extract_file_if_running_x64(
+        &mut self,
+        name: impl AsRef<[u8]> + Copy,
+        x64: &[u8],
+        x86: &[u8],
+    ) {
         // The result of the system call isn't simulated, which leaves this on the stack
         self.push("|");
         self.pop_to_0();
@@ -142,9 +147,18 @@ impl TestInstaller {
         // Jump addresses are encoded as the index of the entry + 1
         let else_address = i32::try_from(self.entries.len()).unwrap() + 4;
         self.entry(26, [variable, zero, else_address, NONE, 0, 0]);
-        self.extract_file(name, x64);
-        self.entry(2, [else_address + 1, 0, 0, 0, 0, 0]);
-        self.extract_file(name, x86);
+        let position = self.add_file(x64);
+        self.extract_file_at(name, position);
+        self.skip_next_entry();
+        let position = self.add_file(x86);
+        self.extract_file_at(name, position);
+    }
+
+    /// `Goto +2`
+    pub fn skip_next_entry(&mut self) {
+        // Jump addresses are encoded as the index of the entry + 1
+        let address = i32::try_from(self.entries.len()).unwrap() + 3;
+        self.entry(2, [address, 0, 0, 0, 0, 0]);
     }
 
     /// `RMDir /r "path"`
@@ -350,9 +364,19 @@ pub fn msix_bundle(architectures: &[&str]) -> Vec<u8> {
 
 /// Returns an MSIX package with the given processor architecture.
 pub fn msix(architecture: &str) -> Vec<u8> {
+    msix_with_attribute(&format!(r#"ProcessorArchitecture="{architecture}""#))
+}
+
+/// Returns an MSIX package that doesn't specify a processor architecture.
+pub fn msix_without_architecture() -> Vec<u8> {
+    msix_with_attribute("")
+}
+
+/// Returns an MSIX package with an additional attribute in its identity.
+fn msix_with_attribute(attribute: &str) -> Vec<u8> {
     let manifest = format!(
         r#"<Package>
-            <Identity Name="Test" Publisher="CN=Test" Version="1.0.0.0" ProcessorArchitecture="{architecture}" />
+            <Identity Name="Test" Publisher="CN=Test" Version="1.0.0.0" {attribute} />
         </Package>"#
     );
     zip(&[
