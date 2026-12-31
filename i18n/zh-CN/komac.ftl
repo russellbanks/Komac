@@ -155,6 +155,7 @@ error-failed-to-connect = 无法连接到 GitHub。请检查网络连接。
 error-invalid-repository = GitHub 仓库的格式应为 `owner/name`，但实际为 `{ $value }`
 error-package-not-found = { $identifier } 在 { $upstream } 中不存在
 error-manifest-not-found = 在 { $path } 中未找到 { $manifest_type } 清单
+error-archive-binaries-depend-on-path = --archive-binaries-depend-on-path 选项需要至少一个包含便携版程序的 ZIP 安装包。
 error-no-valid-files = 未找到 { $path } 的有效文件
 error-version-not-found = { $identifier } 版本 { $version } 在 { $upstream } 中不存在
 error-replacement-version-not-found = 替换版本 { $version } 在 { $upstream } 中不存在。最接近的版本是 { $closest }
@@ -224,6 +225,7 @@ arg-complete-shell = 指定要为其生成补全脚本的 shell
         指定要为其生成补全脚本的 shell。
 
         如果未指定，将根据当前环境推断 shell。
+arg-archive-binaries-depend-on-path = 将 ZIP 安装包中的便携版程序的安装位置直接添加到 PATH
 arg-concurrent-downloads = 同时下载的安装程序数量
 arg-created-with = 调用 Komac 的外部工具名称
 arg-created-with-url = 调用 Komac 的外部工具 URL
