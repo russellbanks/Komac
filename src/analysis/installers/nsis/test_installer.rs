@@ -98,16 +98,27 @@ impl TestInstaller {
         self.entry(4, [NONE; 6]);
     }
 
-    /// `Call`, with the section's code as the function.
-    pub fn call_section(&mut self) {
+    /// `Call`, with the index of the function's first entry.
+    pub fn call(&mut self, function: i32) {
         // Addresses are encoded as the index of the entry + 1
-        self.entry(5, [1, 0, 0, 0, 0, 0]);
+        self.entry(5, [function + 1, 0, 0, 0, 0, 0]);
     }
 
-    /// Ends the section and starts `Function .onInit`, which is executed before it.
-    pub fn start_on_init(&mut self) {
+    /// `Call`, with the section's code as the function.
+    pub fn call_section(&mut self) {
+        self.call(0);
+    }
+
+    /// Ends the section or function and starts a new function, returning the index of its first
+    /// entry.
+    pub fn start_function(&mut self) -> i32 {
         self.entry(1, [NONE; 6]);
-        self.code_on_init = i32::try_from(self.entries.len()).unwrap();
+        i32::try_from(self.entries.len()).unwrap()
+    }
+
+    /// Starts `Function .onInit`, which is executed before the section.
+    pub fn start_on_init(&mut self) {
+        self.code_on_init = self.start_function();
     }
 
     /// `CallInstDLL "$PLUGINSDIR\dll" function`

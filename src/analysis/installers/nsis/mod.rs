@@ -195,21 +195,30 @@ fn payload_architecture<R: Read + Seek>(
         .min()
 }
 
-/// Returns the lowercase name of an app or file without any separators or architectures, so that it
-/// is the same for `Test App`, `TestApp-x64` and `testapp_ia32`. Also returns whether it had an
-/// architecture.
+/// Returns the lowercase name of an app or file without any separators, versions or architectures, so
+/// that it is the same for `Test App`, `TestApp_1.2.3_x64` and `testapp (32-bit)`. Also returns
+/// whether it had an architecture.
 fn comparable_name(name: &str) -> (String, bool) {
     /// Architectures that can be at the end of a word, with those that end with another one first.
-    const ARCHITECTURES: [&str; 15] = [
-        "aarch64", "arm64", "amd64", "win64", "win32", "ia32", "i386", "i686", "x64", "x86", "x32",
-        "64bit", "32bit", "64", "32",
+    const ARCHITECTURES: [&str; 16] = [
+        "aarch64", "arm64ec", "arm64", "amd64", "win64", "win32", "ia32", "i386", "i686", "x64",
+        "x86", "x32", "64bit", "32bit", "64", "32",
     ];
 
     let mut has_architecture = false;
+    let mut is_after_bits = false;
     let name = name
         .to_lowercase()
-        .split(|char: char| !char.is_alphanumeric())
+        .split(|char: char| !char.is_alphanumeric() && char != '.')
+        .filter(|word| !is_version(word))
+        .flat_map(|word| word.split('.'))
         .map(|word| {
+            // This is the end of `64-bit`
+            if word == "bit" && is_after_bits {
+                return "";
+            }
+            is_after_bits = word.ends_with("64") || word.ends_with("32");
+
             // `arm` is also the end of other words, such as alarm
             let without_architecture = if word == "arm" {
                 Some("")
@@ -223,6 +232,16 @@ fn comparable_name(name: &str) -> (String, bool) {
         })
         .collect();
     (name, has_architecture)
+}
+
+/// Returns `true` for a version such as `1.2.3` or `v1.2`, but not for a number such as `2`, which can
+/// be a part of the app's name.
+fn is_version(word: &str) -> bool {
+    let word = word.strip_prefix('v').unwrap_or(word);
+    word.contains('.')
+        && word
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn exe_architecture<R: Read + Seek>(files: &mut Files<R>, position: u64) -> Result<Architecture> {
@@ -498,7 +517,7 @@ mod tests {
     /// An x64 app can include a helper for 32-bit processes.
     #[rstest]
     fn helper_named_after_app_does_not_change_architecture(
-        #[values("TestApp32.exe", "TestApp_x86.exe")] helper: &str,
+        #[values("TestApp32.exe", "TestApp_x86.exe", "TestApp 2.exe")] helper: &str,
         #[values(false, true)] is_helper_first: bool,
     ) {
         let mut files = [
@@ -512,6 +531,25 @@ mod tests {
         for (name, machine) in files {
             installer.extract_file(name, &pe(machine));
         }
+
+        assert_eq!(analyze(&installer).architecture, Architecture::X64);
+    }
+
+    /// File names can include more than the app's name, such as the version that MSIX packages have
+    /// by default.
+    #[rstest]
+    #[case::msix("TestApp_1.2.3.0_x64.msix", &msix("x64"))]
+    #[case::version("Test App 1.2.3.exe", &pe(IMAGE_FILE_MACHINE_AMD64))]
+    #[case::version_with_prefix("TestApp-v1.23.exe", &pe(IMAGE_FILE_MACHINE_AMD64))]
+    #[case::bits("Test App (64-bit).exe", &pe(IMAGE_FILE_MACHINE_AMD64))]
+    #[case::arm64ec("TestApp_arm64ec.exe", &pe(IMAGE_FILE_MACHINE_AMD64))]
+    fn helper_with_shorter_name_does_not_change_architecture(
+        #[case] name: &str,
+        #[case] app: &[u8],
+    ) {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.extract_file("TestAppUI.exe", &pe(IMAGE_FILE_MACHINE_I386));
+        installer.extract_file(name, app);
 
         assert_eq!(analyze(&installer).architecture, Architecture::X64);
     }

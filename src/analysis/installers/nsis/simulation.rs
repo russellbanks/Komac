@@ -7,11 +7,15 @@ use super::{
     NsisError,
     entry::{Entry, EntryError, plugin::Commands},
     header::Header,
-    state::NsisState,
+    state::{MAX_EXECUTED_ENTRIES, NsisState},
 };
 
 /// The maximum number of times that a script is simulated again with different exit codes.
 const MAX_RETRIES: usize = 32;
+
+/// The maximum number of entries that can be executed before a script is no longer simulated again.
+/// An infinite loop takes a while to simulate, and exit codes might not be able to end it.
+const MAX_TOTAL_ENTRIES: usize = MAX_EXECUTED_ENTRIES * 8;
 
 /// The result of simulating an installer's script.
 pub struct Simulation<'data> {
@@ -37,12 +41,23 @@ impl<'data> Simulation<'data> {
         header: &Header,
         manifest: Option<&str>,
     ) -> Result<Self, NsisError> {
+        Self::with_max_entries(data, header, manifest, MAX_TOTAL_ENTRIES)
+    }
+
+    fn with_max_entries(
+        data: &'data [u8],
+        header: &Header,
+        manifest: Option<&str>,
+        max_entries: usize,
+    ) -> Result<Self, NsisError> {
         let mut best = Self::run(data, header, manifest, Commands::default())?;
         let mut retries = IndexSet::<BTreeSet<String>>::new();
         retries.extend(best.state.commands.retries().take(MAX_RETRIES));
 
+        let mut executed_entries = best.state.executed_entries;
         let mut index = 0;
         while !best.is_complete()
+            && executed_entries < max_entries
             && let Some(failing) = retries.get_index(index)
         {
             debug!(?failing, "Simulating again with failing commands");
@@ -51,6 +66,7 @@ impl<'data> Simulation<'data> {
 
             retries.extend(simulation.state.commands.retries().take(MAX_RETRIES));
             retries.truncate(MAX_RETRIES);
+            executed_entries += simulation.state.executed_entries;
             index += 1;
 
             if simulation.progress() > best.progress() {
@@ -70,21 +86,11 @@ impl<'data> Simulation<'data> {
         let mut state = NsisState::new(data, header, manifest)?;
         state.commands = commands;
         let mut errors = Vec::new();
-        let mut quit_early = false;
-
-        // If no commands were run, their exit codes can't have caused the installer to quit
-        let is_early = |state: &NsisState| {
-            state.registry.display_name().is_none() && !state.commands.is_empty()
-        };
 
         // https://nsis.sourceforge.io/Reference/.onInit
         if header.code_on_init() != -1 {
             debug!("Simulating code execution for .onInit callback");
-            match state.execute_code_segment(header.code_on_init()) {
-                Ok(Entry::Quit) => quit_early = is_early(&state),
-                Err(error) => errors.push(error),
-                _ => {}
-            }
+            errors.extend(state.execute_code_segment(header.code_on_init()).err());
         }
 
         for (index, section) in header.blocks().sections(data).enumerate() {
@@ -93,14 +99,14 @@ impl<'data> Simulation<'data> {
                 state.get_string(section.name_offset())
             );
             match state.execute_code_segment(section.code_offset()) {
-                Ok(Entry::Quit) => {
-                    quit_early |= is_early(&state);
-                    break;
-                }
+                Ok(Entry::Quit) => break,
                 Err(error) => errors.push(error),
                 _ => {}
             }
         }
+
+        // The installer has finished by now, so it isn't early if it quits in .onInstSuccess
+        let quit_early = state.quit_early;
 
         // https://nsis.sourceforge.io/Reference/.onInstSuccess
         if header.code_on_inst_success() != -1 {
@@ -212,6 +218,32 @@ mod tests {
         assert!(simulate(&installer, has_publisher));
     }
 
+    #[test]
+    fn retries_if_called_function_quits() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.write_registry_string("DisplayName", TestInstaller::APP_NAME);
+        let function = installer.start_function();
+        quit_if_command_returns(&mut installer, "tasklist.exe", "0");
+        installer.write_registry_string("Publisher", "Test");
+        installer.start_on_init();
+        installer.call(function);
+
+        assert!(simulate(&installer, has_publisher));
+    }
+
+    /// The reason that a function quits isn't always simulated, so the app can still be registered.
+    #[test]
+    fn continues_after_called_function_quits() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        let function = installer.start_function();
+        installer.quit();
+        installer.start_on_init();
+        installer.call(function);
+        installer.write_registry_string("DisplayName", TestInstaller::APP_NAME);
+
+        simulate(&installer, |best| assert!(best.is_complete()));
+    }
+
     /// Exit codes can't change whether `.onInit` quits if it doesn't run any commands.
     #[test]
     fn does_not_retry_if_on_init_quits_without_running_commands() {
@@ -287,6 +319,21 @@ mod tests {
     }
 
     #[test]
+    fn functions_can_call_each_other() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        let mut function = installer.start_function();
+        for _ in 0..100 {
+            let caller = installer.start_function();
+            installer.call(function);
+            function = caller;
+        }
+        installer.start_on_init();
+        installer.call(function);
+
+        assert_eq!(simulate(&installer, |best| best.errors.clone()), []);
+    }
+
+    #[test]
     fn function_can_be_called_repeatedly() {
         let mut installer = TestInstaller::new(Compression::Zlib, false);
         installer.start_on_init();
@@ -318,6 +365,25 @@ mod tests {
                 String::from("second.exe"),
             ])]));
         });
+    }
+
+    /// The first simulation executes 5 entries before it aborts.
+    #[rstest]
+    #[case::reached(5, false)]
+    #[case::not_reached(6, true)]
+    fn stops_retrying_after_executing_max_entries(
+        #[case] max_entries: usize,
+        #[case] expected: bool,
+    ) {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        check_command(&mut installer, "setup.exe", "1");
+        installer.write_registry_string("DisplayName", TestInstaller::APP_NAME);
+
+        let data = installer.header();
+        let header = Header::read_from(&data, false).unwrap();
+        let simulation = Simulation::with_max_entries(&data, &header, None, max_entries).unwrap();
+
+        assert_eq!(simulation.is_complete(), expected);
     }
 
     #[test]

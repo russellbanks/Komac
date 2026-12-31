@@ -65,8 +65,10 @@ impl Call for Kernel32 {
             }
             // `GetCurrentProcess` isn't implemented, so the process isn't on the stack
             "IsWow64Process" => call.is_stack_output(1).then_some("1"),
-            // The machine type of the process, which is `IMAGE_FILE_MACHINE_I386`
-            "IsWow64Process2" => call.is_stack_output(1).then_some("332"),
+            // The machine types of the process and Windows, which are `IMAGE_FILE_MACHINE_I386` and
+            // `IMAGE_FILE_MACHINE_AMD64`
+            "IsWow64Process2" if call.is_stack_output(1) => Some("332"),
+            "IsWow64Process2" => call.is_stack_output(2).then_some("34404"),
             _ => None,
         }
     }

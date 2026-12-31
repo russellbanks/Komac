@@ -138,4 +138,32 @@ mod tests {
                 .eq(["0"])
         );
     }
+
+    /// `${If} ${IsNativeAMD64}` pops the architecture of Windows.
+    ///
+    /// <https://github.com/NSIS-Dev/nsis/blob/v311/Include/x64.nsh#L78>
+    #[test]
+    fn windows_is_x64() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.push("unrelated");
+        for call in ["GetCurrentProcess()p.s", "IsWow64Process2(ps,*i,*i0s)"] {
+            installer.push(&format!("kernel32::{call}"));
+            installer.call_plugin("System.dll", "Call");
+        }
+
+        let data = installer.header();
+        let header = Header::read_from(&data, false).unwrap();
+        let mut state = NsisState::new(&data, &header, None).unwrap();
+        state.execute_code_segment(0).unwrap();
+
+        // `IMAGE_FILE_MACHINE_AMD64`
+        assert_eq!(
+            state
+                .stack
+                .iter()
+                .map(|value| value.to_string_lossy())
+                .collect::<Vec<_>>(),
+            ["unrelated", "34404"]
+        );
+    }
 }

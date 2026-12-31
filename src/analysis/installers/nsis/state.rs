@@ -25,7 +25,7 @@ use crate::analysis::installers::nsis::{
 
 /// The maximum number of entries that can be executed within a single code segment before it is
 /// considered to be an infinite loop.
-const MAX_EXECUTED_ENTRIES: usize = 1 << 20;
+pub const MAX_EXECUTED_ENTRIES: usize = 1 << 20;
 
 /// The number of times an entry is logged within a single code segment before further executions
 /// of it (such as the iterations of a loop) are no longer logged.
@@ -34,7 +34,7 @@ const MAX_LOGGED_EXECUTIONS: u16 = 3;
 /// The maximum number of functions that can be called from within each other before it is
 /// considered to be an infinite loop. Each one uses some of the stack, which would otherwise
 /// overflow.
-const MAX_CALL_DEPTH: usize = 16;
+const MAX_CALL_DEPTH: usize = 128;
 
 pub struct NsisState<'data> {
     pub str_block: &'data [u8],
@@ -49,6 +49,11 @@ pub struct NsisState<'data> {
     pub status_up_hack: I32<LE>,
     pub mock_caller: MockCaller,
     pub commands: Commands,
+    /// The number of entries that have been executed.
+    pub executed_entries: usize,
+    /// Whether the installer quit without registering the app, after running a command. If no
+    /// commands were run, their exit codes can't have caused it to quit.
+    pub quit_early: bool,
     /// The names of extracted files that depend on variables, by the offset of the name and the
     /// position of the file's data.
     extracted_names: HashMap<(i32, i32), IndexSet<NsisString>>,
@@ -86,6 +91,8 @@ impl<'data> NsisState<'data> {
             status_up_hack: I32::ZERO,
             mock_caller: MockCaller::new(),
             commands: Commands::default(),
+            executed_entries: 0,
+            quit_early: false,
             extracted_names: HashMap::new(),
             call_depth: 0,
             version: NsisVersion::default(),
@@ -365,6 +372,9 @@ impl<'data> NsisState<'data> {
     /// Executes an entry, and the function that it calls if it is [`Entry::Call`].
     ///
     /// The function isn't called by [`Entry::execute`], as that uses a lot more of the stack.
+    ///
+    /// The caller continues even if the function quits, as the reason that it quit might not be
+    /// simulated.
     fn execute_entry(&mut self, entry: Entry) -> Result<i32, EntryError> {
         let next_address = entry.execute(self)?;
 
@@ -408,6 +418,8 @@ impl<'data> NsisState<'data> {
                 return Err(EntryError::Invalid);
             };
 
+            self.executed_entries += 1;
+
             let suppress_logs = level_enabled!(Level::DEBUG) && {
                 let count = execution_counts.entry(index).or_default();
                 *count = count.saturating_add(1);
@@ -433,6 +445,11 @@ impl<'data> NsisState<'data> {
 
                 self.execute_entry(entry)?
             };
+
+            if matches!(entry, Entry::Quit) {
+                self.quit_early |=
+                    self.registry.display_name().is_none() && !self.commands.is_empty();
+            }
 
             if matches!(entry, Entry::Return | Entry::Quit) {
                 return Ok(entry);
