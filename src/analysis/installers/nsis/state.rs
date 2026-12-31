@@ -23,8 +23,8 @@ use crate::analysis::installers::nsis::{
     version::NsisVersion,
 };
 
-/// The maximum number of entries that can be executed within a single code segment before it is
-/// considered to be an infinite loop.
+/// The maximum number of entries that can be executed within a single code segment, including the
+/// functions that it calls, before it is considered to be an infinite loop.
 pub const MAX_EXECUTED_ENTRIES: usize = 1 << 20;
 
 /// The number of times an entry is logged within a single code segment before further executions
@@ -362,7 +362,7 @@ impl<'data> NsisState<'data> {
                     NsisChar::Wide(char) => char.get(),
                 })
                 .rev()
-                .take_while(|&char| char != u16::from(b'\\'))
+                .take_while(|&char| ![b'\\', b'/'].map(u16::from).contains(&char))
                 .any(|char| {
                     NsCode::try_new_with_version(char, self.version).is_some_and(NsCode::is_var)
                 })
@@ -399,13 +399,10 @@ impl<'data> NsisState<'data> {
         // Reset file system directory to root
         self.file_system.set_root();
 
-        // Create a watchdog counter to detect infinite loops
-        let mut watchdog_counter = 0;
-
         // Bounded loops in real installers (e.g. scanning thousands of bytes of a file) can execute
         // far more entries than the script contains, so allow a generous number of executed
         // entries before treating the segment as an infinite loop
-        let infinite_loop_threshold = MAX_EXECUTED_ENTRIES;
+        let infinite_loop_threshold = self.executed_entries + MAX_EXECUTED_ENTRIES;
 
         // Track how many times each entry has been executed so that repeated loop iterations
         // don't flood the debug logs
@@ -455,7 +452,7 @@ impl<'data> NsisState<'data> {
                 return Ok(entry);
             }
 
-            if watchdog_counter >= infinite_loop_threshold {
+            if self.executed_entries > infinite_loop_threshold {
                 return Err(EntryError::InfiniteLoop);
             }
 
@@ -465,8 +462,6 @@ impl<'data> NsisState<'data> {
             } else {
                 position = resolved_address - 1; // -1 because addresses are encoded as +1
             }
-
-            watchdog_counter += 1;
         }
 
         Ok(Entry::Return)

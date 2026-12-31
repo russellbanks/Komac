@@ -302,6 +302,27 @@ mod tests {
         assert_eq!(simulate(&installer, |best| best.errors.clone()), []);
     }
 
+    /// A script can wait in a loop for an app to be closed. If the entries of the function weren't
+    /// counted, the loop would execute too many for the script to be simulated again.
+    #[test]
+    fn retries_if_loop_keeps_calling_function() {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        let function = installer.start_function();
+        for _ in 0..30 {
+            installer.pop_to_0();
+        }
+        installer.push("tasklist.exe");
+        installer.call_plugin("nsExec.dll", "Exec");
+        installer.pop_to_0();
+        let start = installer.start_on_init();
+        installer.call(function);
+        installer.skip_next_entry_unless_0_equals("0");
+        installer.go_to(start);
+        installer.write_registry_string("DisplayName", TestInstaller::APP_NAME);
+
+        simulate(&installer, |best| assert!(best.is_complete()));
+    }
+
     /// The main thread has a stack of 1 MiB on Windows, which is smaller than that of a test.
     #[test]
     fn function_that_always_calls_itself_is_an_infinite_loop() {

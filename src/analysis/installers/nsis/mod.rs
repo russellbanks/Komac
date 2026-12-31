@@ -200,9 +200,9 @@ fn payload_architecture<R: Read + Seek>(
 /// whether it had an architecture.
 fn comparable_name(name: &str) -> (String, bool) {
     /// Architectures that can be at the end of a word, with those that end with another one first.
-    const ARCHITECTURES: [&str; 16] = [
-        "aarch64", "arm64ec", "arm64", "amd64", "win64", "win32", "ia32", "i386", "i686", "x64",
-        "x86", "x32", "64bit", "32bit", "64", "32",
+    const ARCHITECTURES: [&str; 18] = [
+        "aarch64", "arm64ec", "arm64", "amd64", "win64", "win32", "winx64", "winx86", "ia32",
+        "i386", "i686", "x64", "x86", "x32", "64bit", "32bit", "64", "32",
     ];
 
     let mut has_architecture = false;
@@ -484,6 +484,7 @@ mod tests {
     #[case::without_separator("TestAppX64", "TestAppX86")]
     #[case::bits("TestApp64", "TestApp32")]
     #[case::bits_with_unit("TestApp_64bit", "TestApp_32bit")]
+    #[case::windows("TestApp-win64", "TestApp-winx86")]
     #[case::different_cases("TestApp-x64", "testapp-X86")]
     #[case::only_one("Test App (64-bit)", "Test App")]
     #[case::directory(r"amd64\TestApp.amd64", r"i386\TestApp.i386")]
@@ -543,6 +544,7 @@ mod tests {
     #[case::version_with_prefix("TestApp-v1.23.exe", &pe(IMAGE_FILE_MACHINE_AMD64))]
     #[case::bits("Test App (64-bit).exe", &pe(IMAGE_FILE_MACHINE_AMD64))]
     #[case::arm64ec("TestApp_arm64ec.exe", &pe(IMAGE_FILE_MACHINE_AMD64))]
+    #[case::windows("TestApp-winx64.exe", &pe(IMAGE_FILE_MACHINE_AMD64))]
     fn helper_with_shorter_name_does_not_change_architecture(
         #[case] name: &str,
         #[case] app: &[u8],
@@ -584,6 +586,22 @@ mod tests {
         installer.pop_to_0();
         installer.skip_next_entry();
         installer.extract_exe_named_by_0(&pe(IMAGE_FILE_MACHINE_AMD64));
+
+        assert_eq!(analyze(&installer).architecture, Architecture::X64);
+    }
+
+    /// Only the directory depends on a variable, so the name of the file is known.
+    #[rstest]
+    fn architecture_from_exe_in_variable_directory_that_was_not_extracted(
+        #[values(r"\Test App.exe", "/Test App.exe")] name: &str,
+    ) {
+        let mut installer = TestInstaller::new(Compression::Zlib, false);
+        installer.extract_file("7z.exe", &pe(IMAGE_FILE_MACHINE_I386));
+        installer.skip_next_entry();
+        installer.extract_file(
+            [VARIABLE_0, name.as_bytes()].concat(),
+            &pe(IMAGE_FILE_MACHINE_AMD64),
+        );
 
         assert_eq!(analyze(&installer).architecture, Architecture::X64);
     }

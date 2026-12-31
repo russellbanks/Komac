@@ -116,9 +116,17 @@ impl TestInstaller {
         i32::try_from(self.entries.len()).unwrap()
     }
 
-    /// Starts `Function .onInit`, which is executed before the section.
-    pub fn start_on_init(&mut self) {
+    /// Starts `Function .onInit`, which is executed before the section, returning the index of its
+    /// first entry.
+    pub fn start_on_init(&mut self) -> i32 {
         self.code_on_init = self.start_function();
+        self.code_on_init
+    }
+
+    /// `Goto`, with the index of the entry to jump to.
+    pub fn go_to(&mut self, entry: i32) {
+        // Jump addresses are encoded as the index of the entry + 1
+        self.entry(2, [entry + 1, 0, 0, 0, 0, 0]);
     }
 
     /// `CallInstDLL "$PLUGINSDIR\dll" function`
@@ -140,7 +148,7 @@ impl TestInstaller {
     }
 
     /// `File "name"`
-    pub fn extract_file(&mut self, name: &str, contents: &[u8]) {
+    pub fn extract_file(&mut self, name: impl AsRef<[u8]>, contents: &[u8]) {
         let position = self.add_file(contents);
         self.extract_file_at(name, position);
     }
