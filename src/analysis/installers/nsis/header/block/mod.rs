@@ -6,7 +6,7 @@ use strum::{EnumCount, IntoEnumIterator};
 pub use r#type::BlockType;
 use zerocopy::{FromBytes, Immutable, KnownLayout, LE, TryFromBytes, U32, U64};
 
-use super::super::{Entry, NsisError, language::table::LanguageTable, section::Section};
+use super::super::{NsisError, entry::Entry, language::table::LanguageTable, section::Section};
 use crate::read::ReadBytesExt;
 
 #[derive(Clone, Copy, Default, FromBytes, KnownLayout, Immutable)]

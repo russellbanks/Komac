@@ -84,14 +84,6 @@ impl FsEntry {
         }
     }
 
-    /// Returns the position if this entry is a file, or None if it is a directory.
-    pub const fn position(&self) -> Option<u64> {
-        match self {
-            Self::File { position, .. } => Some(*position + size_of::<u32>() as u64),
-            Self::Link { .. } | Self::Directory(_) => None,
-        }
-    }
-
     /// Returns `true` if this entry is a file.
     #[must_use]
     #[inline]

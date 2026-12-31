@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, iter};
 
+use indexmap::IndexSet;
 use indicatif::HumanCount;
 use itertools::Either;
 use tracing::{Level, debug, debug_span, level_enabled, subscriber::NoSubscriber};
@@ -7,7 +8,10 @@ use zerocopy::{FromBytes, I32, LE, U16};
 
 use super::{
     Variables,
-    entry::{Entry, EntryError, ExecFlags, system::MockCaller},
+    entry::{
+        Entry, EntryError, ExecFlags,
+        plugin::{Commands, MockCaller},
+    },
 };
 use crate::analysis::installers::nsis::{
     NsisError,
@@ -19,13 +23,18 @@ use crate::analysis::installers::nsis::{
     version::NsisVersion,
 };
 
-/// The maximum number of entries that can be executed within a single code segment before it is
-/// considered to be an infinite loop.
-const MAX_EXECUTED_ENTRIES: usize = 1 << 20;
+/// The maximum number of entries that can be executed within a single code segment, including the
+/// functions that it calls, before it is considered to be an infinite loop.
+pub const MAX_EXECUTED_ENTRIES: usize = 1 << 20;
 
 /// The number of times an entry is logged within a single code segment before further executions
 /// of it (such as the iterations of a loop) are no longer logged.
 const MAX_LOGGED_EXECUTIONS: u16 = 3;
+
+/// The maximum number of functions that can be called from within each other before it is
+/// considered to be an infinite loop. Each one uses some of the stack, which would otherwise
+/// overflow.
+const MAX_CALL_DEPTH: usize = 128;
 
 pub struct NsisState<'data> {
     pub str_block: &'data [u8],
@@ -39,7 +48,28 @@ pub struct NsisState<'data> {
     pub last_used_exec_flags: ExecFlags,
     pub status_up_hack: I32<LE>,
     pub mock_caller: MockCaller,
+    pub commands: Commands,
+    /// The number of entries that have been executed.
+    pub executed_entries: usize,
+    /// Whether the installer quit without registering the app, after running a command. If no
+    /// commands were run, their exit codes can't have caused it to quit.
+    pub quit_early: bool,
+    /// The names of extracted files that depend on variables, by the offset of the name and the
+    /// position of the file's data.
+    extracted_names: HashMap<(i32, i32), IndexSet<NsisString>>,
+    /// The number of functions that are currently being executed.
+    call_depth: usize,
     version: NsisVersion,
+}
+
+/// A file that a script can extract.
+pub struct ExtractableFile<'a> {
+    pub name: NsisCow<'a>,
+    /// The position of the file's data in the installer.
+    pub position: u64,
+    /// Whether the name could be different, as it depends on a variable and the file wasn't
+    /// extracted.
+    pub is_name_uncertain: bool,
 }
 
 impl<'data> NsisState<'data> {
@@ -60,6 +90,11 @@ impl<'data> NsisState<'data> {
             last_used_exec_flags: ExecFlags::new(),
             status_up_hack: I32::ZERO,
             mock_caller: MockCaller::new(),
+            commands: Commands::default(),
+            executed_entries: 0,
+            quit_early: false,
+            extracted_names: HashMap::new(),
+            call_depth: 0,
             version: NsisVersion::default(),
         };
 
@@ -126,36 +161,22 @@ impl<'data> NsisState<'data> {
             .any(|key| PORTABLE_ENVIRONMENT_VARIABLES.contains(&&**key))
     }
 
-    /// Resolves the string at `relative_offset` in the strings block, substituting any variables,
-    /// shell folders, and language strings it references. A negative offset refers to a string in
-    /// the language table. The string is borrowed from the strings block when it needs no
-    /// substitution, and is `$ERROR` if the offset is invalid.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Truncating u16 as u8 is intentional"
-    )]
-    pub fn get_string(&self, relative_offset: i32) -> NsisCow<'data> {
-        // The strings block starts with a UTF-16 null byte if it is Unicode
+    /// Returns the bytes of the string at `relative_offset` in the strings block, without
+    /// substituting anything. A negative offset refers to a string in the language table.
+    fn string_bytes(&self, relative_offset: i32) -> Option<&'data [u8]> {
         let unicode = self.is_unicode();
 
         // Double the offset if the string is Unicode as each character will be 2 bytes
         let offset = if relative_offset.is_negative() {
             // A negative offset means it's a language string from the language table
-            let Some(offset) = self
-                .language_table
-                .string_offset((relative_offset + 1).unsigned_abs() as usize)
-            else {
-                return NsisCow::Borrowed(NsisStr::error());
-            };
-
-            offset.unsigned_abs() as usize
+            self.language_table
+                .string_offset((relative_offset + 1).unsigned_abs() as usize)?
+                .unsigned_abs() as usize
         } else {
             relative_offset.unsigned_abs() as usize
         } * (usize::from(unicode) + 1);
 
-        let Some(offset_slice) = self.str_block.get(offset..) else {
-            return NsisCow::Borrowed(NsisStr::error());
-        };
+        let offset_slice = self.str_block.get(offset..)?;
 
         // Get the index of the null byte at the end of the string
         let string_end_index = if unicode {
@@ -175,7 +196,24 @@ impl<'data> NsisState<'data> {
             offset_slice.len()
         });
 
-        let string_bytes = &offset_slice[..string_end_index];
+        Some(&offset_slice[..string_end_index])
+    }
+
+    /// Resolves the string at `relative_offset` in the strings block, substituting any variables,
+    /// shell folders, and language strings it references. A negative offset refers to a string in
+    /// the language table. The string is borrowed from the strings block when it needs no
+    /// substitution, and is `$ERROR` if the offset is invalid.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Truncating u16 as u8 is intentional"
+    )]
+    pub fn get_string(&self, relative_offset: i32) -> NsisCow<'data> {
+        // The strings block starts with a UTF-16 null byte if it is Unicode
+        let unicode = self.is_unicode();
+
+        let Some(string_bytes) = self.string_bytes(relative_offset) else {
+            return NsisCow::Borrowed(NsisStr::error());
+        };
 
         let string_chars = if unicode {
             let Ok(chars) = <[U16<LE>]>::ref_from_bytes(string_bytes) else {
@@ -273,6 +311,87 @@ impl<'data> NsisState<'data> {
         value.parse_int(radix).unwrap_or_default()
     }
 
+    /// Records the name that a file was extracted with, as variables in it can change afterwards.
+    pub fn record_extracted_name(&mut self, offset: i32, position: i32, name: NsisCow) {
+        // A borrowed name doesn't have any variables, so it can be resolved at any time
+        if let NsisCow::Owned(name) = name {
+            self.extracted_names
+                .entry((offset, position))
+                .or_default()
+                .insert(name);
+        }
+    }
+
+    /// Returns every file that the script can extract.
+    ///
+    /// This includes files that were deleted afterwards and files in branches that weren't
+    /// executed, such as those for other architectures. A file is returned for each of its names if
+    /// it was extracted repeatedly with different ones.
+    pub fn extractable_files(&self) -> impl Iterator<Item = ExtractableFile<'_>> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::ExtractFile { name, position, .. } => Some((name.get(), position.get())),
+                _ => None,
+            })
+            .flat_map(|(offset, position)| {
+                let names = self.extracted_names.get(&(offset, position));
+                let is_name_uncertain = names.is_none() && self.is_file_name_variable(offset);
+
+                names
+                    .map_or_else(
+                        || Either::Left(iter::once(self.get_string(offset))),
+                        |names| Either::Right(names.iter().map(|name| name.as_nsis_str().into())),
+                    )
+                    .map(move |name| ExtractableFile {
+                        name,
+                        position: position.unsigned_abs().into(),
+                        is_name_uncertain,
+                    })
+            })
+    }
+
+    /// Returns `true` if the file name in the path at `relative_offset` depends on a variable,
+    /// rather than only the directory.
+    fn is_file_name_variable(&self, relative_offset: i32) -> bool {
+        self.string_bytes(relative_offset).is_some_and(|bytes| {
+            NsisStr::from_bytes(bytes, self.is_unicode())
+                .code_units()
+                .map(|char| match char {
+                    NsisChar::Ansi(char) => u16::from(char),
+                    NsisChar::Wide(char) => char.get(),
+                })
+                .rev()
+                .take_while(|&char| char != u16::from(b'\\') && char != u16::from(b'/'))
+                .any(|char| {
+                    NsCode::try_new_with_version(char, self.version).is_some_and(NsCode::is_var)
+                })
+        })
+    }
+
+    /// Executes an entry, and the function that it calls if it is [`Entry::Call`].
+    ///
+    /// The function isn't called by [`Entry::execute`], as that uses a lot more of the stack.
+    ///
+    /// The caller continues even if the function quits, as the reason that it quit might not be
+    /// simulated.
+    fn execute_entry(&mut self, entry: Entry) -> Result<i32, EntryError> {
+        let next_address = entry.execute(self)?;
+
+        if let Entry::Call { address } = entry {
+            if self.call_depth == MAX_CALL_DEPTH {
+                return Err(EntryError::InfiniteLoop);
+            }
+
+            self.call_depth += 1;
+            let result = self.execute_code_segment(self.resolve_address(address.get()) - 1);
+            self.call_depth -= 1;
+            result?;
+        }
+
+        Ok(next_address)
+    }
+
     /// Execute a NSIS code section.
     ///
     /// <https://github.com/NSIS-Dev/nsis/blob/v311/Source/exehead/exec.c#L79>
@@ -280,13 +399,10 @@ impl<'data> NsisState<'data> {
         // Reset file system directory to root
         self.file_system.set_root();
 
-        // Create a watchdog counter to detect infinite loops
-        let mut watchdog_counter = 0;
-
         // Bounded loops in real installers (e.g. scanning thousands of bytes of a file) can execute
         // far more entries than the script contains, so allow a generous number of executed
         // entries before treating the segment as an infinite loop
-        let infinite_loop_threshold = MAX_EXECUTED_ENTRIES;
+        let infinite_loop_threshold = self.executed_entries + MAX_EXECUTED_ENTRIES;
 
         // Track how many times each entry has been executed so that repeated loop iterations
         // don't flood the debug logs
@@ -299,6 +415,8 @@ impl<'data> NsisState<'data> {
                 return Err(EntryError::Invalid);
             };
 
+            self.executed_entries += 1;
+
             let suppress_logs = level_enabled!(Level::DEBUG) && {
                 let count = execution_counts.entry(index).or_default();
                 *count = count.saturating_add(1);
@@ -307,7 +425,9 @@ impl<'data> NsisState<'data> {
 
             let address = if suppress_logs {
                 suppressed_entries += 1;
-                tracing::subscriber::with_default(NoSubscriber::new(), || entry.execute(self))?
+                tracing::subscriber::with_default(NoSubscriber::new(), || {
+                    self.execute_entry(entry)
+                })?
             } else {
                 if suppressed_entries != 0 {
                     debug!(
@@ -320,14 +440,19 @@ impl<'data> NsisState<'data> {
                 let span = debug_span!("", "{}", index + 1);
                 let _enter = span.enter();
 
-                entry.execute(self)?
+                self.execute_entry(entry)?
             };
+
+            if matches!(entry, Entry::Quit) {
+                self.quit_early |=
+                    self.registry.display_name().is_none() && !self.commands.is_empty();
+            }
 
             if matches!(entry, Entry::Return | Entry::Quit) {
                 return Ok(entry);
             }
 
-            if watchdog_counter >= infinite_loop_threshold {
+            if self.executed_entries > infinite_loop_threshold {
                 return Err(EntryError::InfiniteLoop);
             }
 
@@ -337,8 +462,6 @@ impl<'data> NsisState<'data> {
             } else {
                 position = resolved_address - 1; // -1 because addresses are encoded as +1
             }
-
-            watchdog_counter += 1;
         }
 
         Ok(Entry::Return)

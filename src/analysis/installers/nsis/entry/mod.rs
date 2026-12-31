@@ -3,10 +3,10 @@ mod del_flags;
 mod exec_flag;
 mod generic_access_rights;
 mod message_box;
+pub mod plugin;
 mod push_pop;
 mod seek_from;
 mod show_window;
-pub mod system;
 mod window_message;
 
 use std::cmp::{Ordering, max};
@@ -442,9 +442,7 @@ impl Entry {
                 debug!("Quit");
             }
             Self::Call { address } => {
-                let resolved_address = state.resolve_address(address.get()) - 1;
-                debug!("Call {resolved_address}");
-                state.execute_code_segment(resolved_address)?;
+                debug!("Call {}", state.resolve_address(address.get()) - 1);
             }
             Self::UpdateText { update_str, .. } => {
                 debug!("DetailPrint: {}", state.get_string(update_str.get()));
@@ -656,7 +654,8 @@ impl Entry {
                 datetime,
                 allow_ignore: _allow_ignore,
             } => {
-                let name = state.get_string(name.get());
+                let name_offset = name.get();
+                let name = state.get_string(name_offset);
                 // NSIS uses `u64::MAX` to represent no date. This is past the maximum timestamp, so it
                 // becomes `None`, as does any other date that is out of range.
                 let date = Timestamp::try_from(FileTime::new(datetime.get())).ok();
@@ -671,6 +670,7 @@ impl Entry {
                     position.get().unsigned_abs(),
                     RelativeLocation::Current,
                 );
+                state.record_extracted_name(name_offset, position.get(), name);
             }
             Self::DeleteFile { filename, flags } => {
                 let filename = state.get_string(filename.get());
@@ -1102,12 +1102,7 @@ impl Entry {
                 let function = state.get_string(function.get());
 
                 if *display_text == I32::ZERO {
-                    if dll_file_name.as_nsis_str().ends_with("System.dll")
-                        && function == "Call"
-                        && let Some(call) = state.stack.pop()
-                    {
-                        state.mock_caller.call(&call.to_string_lossy());
-                    }
+                    plugin::call(dll_file_name.as_nsis_str(), function.as_nsis_str(), state);
                     debug!(
                         "CallInstDLL: {dll_file_name} {function}{}",
                         if no_unload.get() == 1 {

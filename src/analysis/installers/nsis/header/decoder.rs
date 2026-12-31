@@ -1,10 +1,11 @@
 use std::io::{Read, Result, Seek};
 
 use bzip2::read::BzDecoder;
-use flate2::read::ZlibDecoder;
+use flate2::{Decompress, read::ZlibDecoder};
 use lzma_rust2::LzmaReader;
 
-use super::LzmaStreamHeader;
+use super::{Compression, LzmaStreamHeader};
+use crate::read::ReadBytesExt;
 
 pub enum Decoder<R: Read + Seek> {
     Lzma(Box<LzmaReader<R>>),
@@ -14,8 +15,24 @@ pub enum Decoder<R: Read + Seek> {
 }
 
 impl<R: Read + Seek> Decoder<R> {
+    /// Creates a new decoder from a reader that is positioned at the start of the compressed data.
+    pub fn new(mut reader: R, compression: Compression) -> Result<Self> {
+        Ok(match compression {
+            Compression::Lzma(_) => {
+                let header = reader.read_t::<LzmaStreamHeader>()?;
+                Self::new_lzma1(reader, header)?
+            }
+            Compression::BZip2 => Self::BZip2(BzDecoder::new(reader)),
+            Compression::Zlib => Self::Zlib(ZlibDecoder::new_with_decompress(
+                reader,
+                Decompress::new(false),
+            )),
+            Compression::None => Self::None(reader),
+        })
+    }
+
     /// Creates a new LZMA1 decoder from a reader and an [`LzmaStreamHeader`].
-    pub fn new_lzma1(reader: R, header: LzmaStreamHeader) -> lzma_rust2::Result<Self> {
+    fn new_lzma1(reader: R, header: LzmaStreamHeader) -> lzma_rust2::Result<Self> {
         LzmaReader::new_with_props(
             reader,
             u64::MAX,

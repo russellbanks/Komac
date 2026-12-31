@@ -1,6 +1,7 @@
 pub mod block;
 mod compression;
 mod decoder;
+mod files;
 pub mod flags;
 
 use std::{
@@ -8,10 +9,9 @@ use std::{
     io::{Error, ErrorKind, Read, Seek},
 };
 
-use bzip2::read::BzDecoder;
 pub use compression::Compression;
 pub use decoder::Decoder;
-use flate2::{Decompress, read::ZlibDecoder};
+pub use files::Files;
 use tracing::debug;
 use zerocopy::{FromBytes, I32, LE};
 
@@ -112,10 +112,7 @@ pub struct Header {
 
 pub struct Decompressed<R: Read + Seek> {
     pub data: Vec<u8>,
-    pub is_solid: bool,
-    pub non_solid_start_offset: u32,
-    pub compression: Compression,
-    pub decoder: Decoder<R>,
+    pub files: Files<R>,
 }
 
 fn is_lzma(data: &[u8]) -> Option<Compression> {
@@ -244,20 +241,11 @@ impl Header {
             compressed_header_size &= !IS_COMPRESSED_MASK;
         }
 
+        let header_offset = reader.stream_position()?;
+
         debug!(?compression, is_solid, compressed_header_size);
 
-        let mut decoder = match compression {
-            Compression::Lzma(_) => {
-                let header = reader.read_t::<LzmaStreamHeader>()?;
-                Decoder::new_lzma1(reader, header)?
-            }
-            Compression::BZip2 => Decoder::BZip2(BzDecoder::new(reader)),
-            Compression::Zlib => Decoder::Zlib(ZlibDecoder::new_with_decompress(
-                reader,
-                Decompress::new(false),
-            )),
-            Compression::None => Decoder::None(reader),
-        };
+        let mut decoder = Decoder::new(reader, compression)?;
 
         if is_solid {
             let decompressed_header_size = decoder.read_u32::<LE>()?;
@@ -275,12 +263,23 @@ impl Header {
         let mut decompressed_data = vec![0; first_header.length_of_header() as usize];
         decoder.read_exact(&mut decompressed_data)?;
 
+        let (files_offset, solid_header_size) = if is_solid {
+            // The header is prefixed with its size
+            let header_size = (size_of::<u32>() + decompressed_data.len()) as u64;
+            (header_offset, Some(header_size))
+        } else {
+            // The files are stored directly after the compressed header
+            (header_offset + u64::from(compressed_header_size), None)
+        };
+
         Ok(Decompressed {
             data: decompressed_data,
-            is_solid,
-            non_solid_start_offset: compressed_header_size,
-            compression,
-            decoder,
+            files: Files::new(
+                decoder.into_inner(),
+                compression,
+                files_offset,
+                solid_header_size,
+            ),
         })
     }
 

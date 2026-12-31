@@ -167,11 +167,28 @@ impl Msix {
             }
         }
 
+        // The architecture is only required if the package contains executable code
+        // https://learn.microsoft.com/uwp/schemas/appxpackage/uapmanifestschema/element-identity
+        if manifest.identity.processor_architecture.is_empty() {
+            manifest.identity.processor_architecture = Architecture::Neutral.to_string();
+        }
+
         Ok(Self {
             appx_manifest,
             signature_sha_256,
             manifest,
         })
+    }
+}
+
+impl Msix {
+    /// Returns the package's processor architecture.
+    pub fn architecture(&self) -> Architecture {
+        self.manifest
+            .identity
+            .processor_architecture
+            .parse()
+            .unwrap_or(Architecture::X86)
     }
 }
 
@@ -200,12 +217,7 @@ impl Installers for Msix {
                         .map(|target_device_family| target_device_family.min_version)
                         .min()
                 }),
-            architecture: self
-                .manifest
-                .identity
-                .processor_architecture
-                .parse()
-                .unwrap_or(Architecture::X86),
+            architecture: self.architecture(),
             r#type: if is_appx {
                 Some(InstallerType::Appx)
             } else {
@@ -315,4 +327,40 @@ pub struct Capabilities {
 #[derive(Clone, Default)]
 pub struct FileTypeAssociation {
     supported_file_types: BTreeSet<FileExtension>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use rstest::rstest;
+    use winget_types::installer::{Architecture, InstallationMetadata};
+
+    use super::{Msix, get_install_location};
+    use crate::analysis::{
+        Installers,
+        installers::nsis::test_installer::{msix, msix_without_architecture},
+    };
+
+    #[rstest]
+    #[case::x64(msix("x64"), Architecture::X64)]
+    #[case::unspecified(msix_without_architecture(), Architecture::Neutral)]
+    fn reads_architecture(#[case] msix: Vec<u8>, #[case] expected: Architecture) {
+        let installer = Msix::new(Cursor::new(msix))
+            .unwrap()
+            .installers()
+            .swap_remove(0);
+
+        assert_eq!(installer.architecture, expected);
+        assert_eq!(
+            installer.installation_metadata,
+            InstallationMetadata::new_install_location(get_install_location(
+                "Test",
+                "CN=Test",
+                "1.0.0.0",
+                expected.as_str(),
+                ""
+            ))
+        );
+    }
 }

@@ -3,7 +3,7 @@ use std::{fmt::Display, io, ops::Deref};
 use thiserror::Error;
 use zerocopy::{ConvertError, KnownLayout, SizeError};
 
-use super::EntryError;
+use super::entry::EntryError;
 
 #[derive(Error, Debug)]
 pub enum NsisError {

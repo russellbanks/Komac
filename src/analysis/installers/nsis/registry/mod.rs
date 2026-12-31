@@ -55,6 +55,13 @@ impl Registry {
         })
     }
 
+    /// Returns the first `DisplayName` value, which an installer writes to register the app.
+    pub fn display_name(&self) -> Option<&Value> {
+        const DISPLAY_NAME: &str = "DisplayName";
+
+        self.get_value_by_name(DISPLAY_NAME)
+    }
+
     /// Inserts the value into the registry.
     ///
     /// If the registry did not have this value name present, [`None`] is returned.
