@@ -362,7 +362,7 @@ impl<'data> NsisState<'data> {
                     NsisChar::Wide(char) => char.get(),
                 })
                 .rev()
-                .take_while(|&char| ![b'\\', b'/'].map(u16::from).contains(&char))
+                .take_while(|&char| char != u16::from(b'\\') && char != u16::from(b'/'))
                 .any(|char| {
                     NsCode::try_new_with_version(char, self.version).is_some_and(NsCode::is_var)
                 })

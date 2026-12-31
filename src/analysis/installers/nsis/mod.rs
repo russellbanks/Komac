@@ -459,7 +459,7 @@ mod tests {
     ) {
         let mut installer = TestInstaller::new(compression, is_solid);
         for (directory, machine) in ["first", "second"].into_iter().zip(machines) {
-            installer.extract_file(&format!(r"{directory}\Test App.exe"), &pe(machine));
+            installer.extract_file(format!(r"{directory}\Test App.exe"), &pe(machine));
         }
 
         assert_eq!(analyze(&installer).architecture, expected);
@@ -495,11 +495,11 @@ mod tests {
     ) {
         let mut installer = TestInstaller::new(Compression::Zlib, false);
         if is_msix {
-            installer.extract_file(&format!("{x64}.msix"), &msix("x64"));
-            installer.extract_file(&format!("{x86}.msix"), &msix("x86"));
+            installer.extract_file(format!("{x64}.msix"), &msix("x64"));
+            installer.extract_file(format!("{x86}.msix"), &msix("x86"));
         } else {
-            installer.extract_file(&format!("{x64}.exe"), &pe(IMAGE_FILE_MACHINE_AMD64));
-            installer.extract_file(&format!("{x86}.exe"), &pe(IMAGE_FILE_MACHINE_I386));
+            installer.extract_file(format!("{x64}.exe"), &pe(IMAGE_FILE_MACHINE_AMD64));
+            installer.extract_file(format!("{x86}.exe"), &pe(IMAGE_FILE_MACHINE_I386));
         }
 
         assert_eq!(analyze(&installer).architecture, Architecture::X86);
@@ -770,7 +770,7 @@ mod tests {
     ) {
         let mut installer = TestInstaller::new(Compression::Zlib, false);
         installer.extract_file("Microsoft.VCLibs.appx", &msix("arm64"));
-        installer.extract_file(&format!("TestApp.{extension}"), &msix_bundle(architectures));
+        installer.extract_file(format!("TestApp.{extension}"), &msix_bundle(architectures));
 
         assert_eq!(analyze(&installer).architecture, expected);
     }
