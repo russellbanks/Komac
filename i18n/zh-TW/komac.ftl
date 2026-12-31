@@ -156,6 +156,7 @@ error-failed-to-connect = 無法連線到 GitHub。請檢查網路連線。
 error-invalid-repository = GitHub 存放庫的格式應為 `owner/name`，但實際為 `{ $value }`
 error-package-not-found = { $identifier } 不存在於 { $upstream } 中
 error-manifest-not-found = 在 { $path } 中找不到 { $manifest_type } 資訊清單
+error-archive-binaries-depend-on-path = --archive-binaries-depend-on-path 選項需要至少一個含有可攜式程式的 ZIP 安裝套件。
 error-no-valid-files = 找不到 { $path } 的有效檔案
 error-version-not-found = { $identifier } 版本 { $version } 不存在於 { $upstream } 中
 error-replacement-version-not-found = 取代版本 { $version } 不存在於 { $upstream } 中。最接近的版本是 { $closest }
@@ -225,6 +226,7 @@ arg-complete-shell = 指定要為其產生自動完成指令碼的 shell
         指定要為其產生自動完成指令碼的 shell。
 
         如果未指定，將根據目前的環境推斷 shell。
+arg-archive-binaries-depend-on-path = 將 ZIP 安裝套件中可攜式程式的安裝位置直接新增至 PATH
 arg-concurrent-downloads = 同時下載的安裝程式數量
 arg-created-with = 呼叫 Komac 的外部工具名稱
 arg-created-with-url = 呼叫 Komac 的外部工具 URL

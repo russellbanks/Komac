@@ -7,7 +7,7 @@ use std::{
 
 use anstream::println;
 use clap::Parser;
-use color_eyre::eyre::Result;
+use color_eyre::eyre::{Result, ensure};
 use indicatif::ProgressBar;
 use inquire::CustomType;
 use secrecy::SecretString;
@@ -60,6 +60,9 @@ pub struct NewVersion {
 
     #[arg(short, long, num_args = 1.., value_hint = clap::ValueHint::Url, help = fl!("arg-urls"))]
     urls: Vec<Url>,
+
+    #[arg(long, help = fl!("arg-archive-binaries-depend-on-path"))]
+    archive_binaries_depend_on_path: bool,
 
     #[arg(long)]
     package_locale: Option<LanguageTag>,
@@ -260,6 +263,15 @@ impl NewVersion {
                     analyzer.installers.iter_mut().zip(zip.installers.iter())
                 {
                     analyzer_installer.nested_installer_type = zip_installer.nested_installer_type;
+                    if self.archive_binaries_depend_on_path
+                        && analyzer_installer.r#type == Some(InstallerType::Zip)
+                        && analyzer_installer
+                            .nested_installer_type
+                            .map(InstallerType::from)
+                            == Some(InstallerType::Portable)
+                    {
+                        analyzer_installer.archive_binaries_depend_on_path = true;
+                    }
                     analyzer_installer
                         .nested_installer_files
                         .clone_from(&zip_installer.nested_installer_files);
@@ -278,6 +290,15 @@ impl NewVersion {
             }
             installers.extend(analyzer_installers);
         }
+
+        ensure!(
+            !self.archive_binaries_depend_on_path
+                || installers
+                    .iter()
+                    .any(|installer| installer.archive_binaries_depend_on_path),
+            "{}",
+            fl!("error-archive-binaries-depend-on-path")
+        );
 
         let default_locale = required_prompt(self.package_locale, Some("en-US"))?;
         let mut installer_manifest = InstallerManifest {

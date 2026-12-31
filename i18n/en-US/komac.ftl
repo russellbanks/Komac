@@ -183,6 +183,7 @@ error-invalid-repository = expected a GitHub repository in the form `owner/name`
 error-package-not-found = { $identifier } does not exist in { $upstream }
 # $manifest_type is the manifest's type as written in its ManifestType field, such as "installer"
 error-manifest-not-found = No { $manifest_type } manifest was found in { $path }
+error-archive-binaries-depend-on-path = The --archive-binaries-depend-on-path flag requires a ZIP installer containing portable binaries.
 error-no-valid-files = No valid files were found for { $path }
 error-version-not-found = { $identifier } version { $version } does not exist in { $upstream }
 error-replacement-version-not-found = Replacement version { $version } does not exist in { $upstream }. The closest version is { $closest }
@@ -257,6 +258,7 @@ arg-complete-shell = Specifies the shell for which to generate the completion sc
         Specifies the shell for which to generate the completion script.
 
         If not provided, the shell will be inferred based on the current environment.
+arg-archive-binaries-depend-on-path = Add the install location of portable ZIP installers directly to PATH
 arg-concurrent-downloads = Number of installers to download at the same time
 arg-created-with = Name of external tool that invoked Komac
 arg-created-with-url = URL to external tool that invoked Komac
