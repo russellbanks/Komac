@@ -307,6 +307,31 @@ jobs:
           # installers-regex: '\.exe$' # Only .exe files
 ```
 
+### Run Komac directly
+
+After installing Komac in your job, pass your token through the `GITHUB_TOKEN` environment variable and use
+`--dry-run` to preview the manifests without a prompt:
+
+```yaml
+- name: Preview WinGet manifest update
+  shell: bash
+  env:
+    GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
+  run: |
+    komac update Contoso.App \
+      --version 1.2.3 \
+      --urls https://example.com/installer.exe \
+      --dry-run
+```
+
+Use `--submit` in place of `--dry-run` to open a pull request. Set `WINGET_TOKEN` to a token from
+[GitHub Token Setup](#github-token-setup). The automatic GitHub Actions token is scoped to the repository
+running the workflow.
+
+If Komac reports `The input device is not a TTY`, check that the final `--submit` or `--dry-run` flag is part
+of the `komac update` command. A missing `\` at the end of the preceding line leaves Komac trying to prompt
+for a submission choice in CI.
+
 ### Alternative actions 🔄
 
 - Run Komac manually: [michidk/run-komac](https://github.com/michidk/run-komac)
