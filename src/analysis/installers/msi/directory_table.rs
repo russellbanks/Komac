@@ -3,12 +3,12 @@ use std::{
     io::{Read, Seek},
 };
 
-use camino::Utf8PathBuf;
 use indexmap::{
     IndexMap,
     map::{Iter, Keys},
 };
 use msi::{Package, Select};
+use winget_types::PathBuf;
 
 use super::property_table::PropertyTable;
 use crate::analysis::installers::utils::{
@@ -114,10 +114,10 @@ impl DirectoryTable {
     /// loop would require the path components to be reversed at the end.
     ///
     /// [Using the Directory Table](https://learn.microsoft.com/windows/win32/msi/using-the-directory-table)
-    pub fn build_directory(&self, current_dir: &str, target_dir: &str) -> Option<Utf8PathBuf> {
+    pub fn build_directory(&self, current_dir: &str, target_dir: &str) -> Option<PathBuf> {
         // If the current directory is the target, return an empty path
         if current_dir == target_dir {
-            return Some(Utf8PathBuf::new());
+            return Some(PathBuf::new());
         }
 
         if let Some((Some(parent), default_dir)) = self.0.get(current_dir)

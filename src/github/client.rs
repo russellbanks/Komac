@@ -13,8 +13,8 @@ use serde::de::DeserializeOwned;
 use winget_types::{
     DefaultLocaleManifest, InstallerManifest, LocaleManifest, Manifest, ManifestType,
     ManifestTypeWithLocale, PackageIdentifier, PackageVersion, VersionManifest,
-    locale::{License, Publisher, ReleaseNotes, Tag},
-    url::{DecodedUrl, LicenseUrl, PackageUrl, PublisherSupportUrl, PublisherUrl, ReleaseNotesUrl},
+    locale::{License, Publisher, ReleaseNotes, Tag, Tags},
+    url::HttpUrl,
 };
 
 use super::{GitHubError, graphql::create_pull_request};
@@ -102,7 +102,7 @@ impl GitHub {
                 is_manifest_file::<LocaleManifest>(
                     &file.name,
                     identifier,
-                    Some(version_manifest.default_locale()),
+                    Some(&version_manifest.default_locale),
                 )
             })
             .map(|file| serde_yaml::from_str::<LocaleManifest>(&file.text))
@@ -114,7 +114,7 @@ impl GitHub {
                 is_manifest_file::<DefaultLocaleManifest>(
                     &file.name,
                     identifier,
-                    Some(version_manifest.default_locale()),
+                    Some(&version_manifest.default_locale),
                 )
             })
             .map(|file| serde_yaml::from_str::<DefaultLocaleManifest>(&file.text))
@@ -366,7 +366,7 @@ impl GitHub {
 
     pub fn get_all_values_from_url(
         &self,
-        url: DecodedUrl,
+        url: HttpUrl,
     ) -> OptionFuture<impl Future<Output = Result<GitHubValues, GitHubError>> + Sized> {
         url.path_segments()
             .and_then(|mut parts| {
@@ -425,7 +425,7 @@ impl GitHub {
                 })
                 .and_then(|name| {
                     format!("https://github.com/{owner}/{repo}/blob/HEAD/{name}")
-                        .parse::<LicenseUrl>()
+                        .parse::<HttpUrl>()
                         .ok()
                 }),
             GetAllValuesGitObject::Unknown => None,
@@ -433,16 +433,19 @@ impl GitHub {
 
         let release = repository.release;
 
-        let topics = repository
-            .topics
-            .nodes
-            .into_iter()
-            .flat_map(|topic_node| Tag::new(topic_node.topic.name))
-            .collect::<BTreeSet<_>>();
+        // The query asks for as many topics as a manifest can have tags
+        let topics = Tags::try_from_iter(
+            repository
+                .topics
+                .nodes
+                .into_iter()
+                .flat_map(|topic_node| Tag::new(topic_node.topic.name)),
+        )
+        .unwrap_or_default();
 
         let issues_url = if repository.has_issues_enabled {
             format!("https://github.com/{owner}/{repo}/issues")
-                .parse::<PublisherSupportUrl>()
+                .parse::<HttpUrl>()
                 .ok()
         } else {
             None
@@ -451,7 +454,7 @@ impl GitHub {
         Ok(GitHubValues {
             description: repository.description,
             publisher: Publisher::from_str(repository.owner.login.as_str()).ok(),
-            publisher_url: PublisherUrl::from_str(repository.owner.url.as_str())?,
+            publisher_url: repository.owner.url.try_into()?,
             issues_url,
             license: repository
                 .license_info
@@ -460,12 +463,11 @@ impl GitHub {
                 })
                 .and_then(|license| License::new(license).ok()),
             license_url,
-            package_url: repository.url.as_str().parse::<PackageUrl>()?,
+            package_url: repository.url.try_into()?,
             release_notes: release
                 .as_ref()
                 .and_then(|release| ReleaseNotes::from_html(release.description_html.as_ref()?)),
-            release_notes_url: release
-                .and_then(|release| release.url.as_str().parse::<ReleaseNotesUrl>().ok()),
+            release_notes_url: release.and_then(|release| release.url.try_into().ok()),
             topics,
         })
     }
@@ -550,7 +552,7 @@ impl GitHub {
         replace_version: Option<&PackageVersion>,
         issue_resolves: &[NonZeroU32],
         created_with: Option<&str>,
-        created_with_url: Option<&DecodedUrl>,
+        created_with_url: Option<&HttpUrl>,
     ) -> Result<create_pull_request::PullRequest, GitHubError> {
         let (current_user, winget_pkgs) =
             tokio::try_join!(self.get_username(), self.get_winget_pkgs().send())?;
@@ -609,19 +611,19 @@ impl GitHub {
 pub struct GitHubValues {
     pub description: Option<String>,
     pub publisher: Option<Publisher>,
-    pub publisher_url: PublisherUrl,
-    pub issues_url: Option<PublisherSupportUrl>,
+    pub publisher_url: HttpUrl,
+    pub issues_url: Option<HttpUrl>,
     pub license: Option<License>,
-    pub license_url: Option<LicenseUrl>,
-    pub package_url: PackageUrl,
+    pub license_url: Option<HttpUrl>,
+    pub package_url: HttpUrl,
     pub release_notes: Option<ReleaseNotes>,
-    pub release_notes_url: Option<ReleaseNotesUrl>,
-    pub topics: BTreeSet<Tag>,
+    pub release_notes_url: Option<HttpUrl>,
+    pub topics: Tags,
 }
 
 impl GitHubValues {
     /// The release's URL, only when the release has notes for it to point to.
-    pub const fn release_notes_url(&self) -> Option<&ReleaseNotesUrl> {
+    pub const fn release_notes_url(&self) -> Option<&HttpUrl> {
         match self.release_notes {
             Some(_) => self.release_notes_url.as_ref(),
             None => None,

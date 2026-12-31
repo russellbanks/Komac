@@ -1,7 +1,7 @@
 use color_eyre::{Report, eyre};
 use cynic::http::CynicReqwestError;
 use thiserror::Error;
-use winget_types::{ManifestType, PackageIdentifier};
+use winget_types::{ManifestType, PackageIdentifier, url::HttpUrlError};
 
 use super::{rest::RestError, upstream, utils::PackagePath};
 use crate::i18n::fl;
@@ -36,7 +36,7 @@ pub enum GitHubError {
     #[error(transparent)]
     YamlError(#[from] serde_yaml::Error),
     #[error(transparent)]
-    UrlParseError(#[from] url::ParseError),
+    HttpUrl(#[from] HttpUrlError),
 }
 
 impl GitHubError {

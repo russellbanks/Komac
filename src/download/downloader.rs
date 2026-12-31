@@ -166,7 +166,7 @@ impl Downloader {
             };
 
             if file_extension.is_some_and(FileExtension::is_app_installer) {
-                *pre_download.url_mut() = AppInstaller::fetch_main_url(res).await?.into();
+                *pre_download.url_mut() = AppInstaller::fetch_main_url(res).await?.try_into()?;
                 continue;
             }
 
@@ -212,13 +212,13 @@ impl Downloader {
 
         buf_writer.shutdown().await?;
 
-        let sha_256 = hasher.finalize();
+        let digest = hasher.finalize();
         progress.finish();
 
         Ok(DownloadedFile {
             download,
             file: temp_file,
-            sha_256: Sha256String::from_digest(&sha_256),
+            sha256: Sha256String::from_digest(&digest),
             last_modified,
         })
     }
@@ -272,7 +272,6 @@ impl fmt::Display for ContentTypeError {
 mod tests {
     use reqwest::header::HeaderValue;
     use rstest::rstest;
-    use url::Url;
 
     use super::{ContentTypeError, PreDownload};
 
@@ -284,8 +283,7 @@ mod tests {
         r#""text/html", "text/plain" and "image/png""#
     )]
     fn content_type_list(#[case] content_types: &[&'static str], #[case] expected: &str) {
-        let download =
-            PreDownload::new(Url::parse("https://example.com/setup.exe").unwrap().into());
+        let download = PreDownload::new("https://example.com/setup.exe".parse().unwrap());
         let error = ContentTypeError::new(
             download,
             content_types.iter().copied().map(HeaderValue::from_static),

@@ -6,7 +6,6 @@ use std::{
 };
 
 use anstream::println;
-use camino::Utf8PathBuf;
 use clap::Parser;
 use color_eyre::eyre::{Error, Result, bail};
 use futures_util::TryFutureExt;
@@ -18,8 +17,11 @@ use tokio::try_join;
 use tracing::warn;
 use winget_types::{
     InstallerManifest, PackageIdentifier, PackageVersion,
-    installer::{Architecture, Installer, InstallerType, NestedInstallerFiles},
-    url::{DecodedUrl, ReleaseNotesUrl},
+    installer::{
+        Architecture, Installer, InstallerType, NestedInstallerFile, NestedInstallerFilePath,
+        NestedInstallerFiles,
+    },
+    url::HttpUrl,
 };
 
 use crate::{
@@ -33,10 +35,9 @@ use crate::{
     },
     i18n::fl,
     manifests::{Url, print_changes},
-    prompts::text::optional_prompt,
+    prompts::text::{TextField, optional_field_prompt},
     terminal::success,
     token::TokenManager,
-    traits::path::NormalizePath,
 };
 
 #[expect(clippy::struct_excessive_bools)]
@@ -76,7 +77,7 @@ pub struct UpdateVersion {
     exit: bool,
 
     #[arg(long, value_hint = clap::ValueHint::Url, help = fl!("arg-update-release-notes-url"))]
-    release_notes_url: Option<ReleaseNotesUrl>,
+    release_notes_url: Option<HttpUrl>,
 
     #[arg(long, env = "KOMAC_CREATED_WITH", help = fl!("arg-created-with"))]
     created_with: Option<String>,
@@ -87,7 +88,7 @@ pub struct UpdateVersion {
         value_hint = clap::ValueHint::Url,
         help = fl!("arg-created-with-url"),
     )]
-    created_with_url: Option<DecodedUrl>,
+    created_with_url: Option<HttpUrl>,
 
     #[arg(
         short,
@@ -187,10 +188,10 @@ impl UpdateVersion {
                 }
                 installers
             })
-            .collect();
+            .collect::<Vec<_>>();
 
         manifests.installer.package_version = self.version.clone();
-        manifests.installer.installers = installers;
+        manifests.installer.installers = installers.try_into()?;
 
         manifests
             .installer
@@ -210,7 +211,8 @@ impl UpdateVersion {
             && let Some(previous_url) = &manifests.default_locale.release_notes_url
         {
             if self.is_interactive() {
-                self.release_notes_url = optional_prompt(
+                self.release_notes_url = optional_field_prompt(
+                    &TextField::new(fl!("field-release-notes-url")),
                     None,
                     Some(suggest_release_notes_url(
                         previous_url.as_str(),
@@ -405,7 +407,7 @@ fn suggest_release_notes_url(
 fn carry_over_nested_installer(
     installer: &mut Installer,
     previous_manifest: &InstallerManifest,
-    possible_installer_files: &[Utf8PathBuf],
+    possible_installer_files: &[NestedInstallerFilePath],
 ) {
     if installer.r#type != Some(InstallerType::Zip) {
         return;
@@ -490,28 +492,33 @@ where
 fn previous_nested_files(
     previous_installer: &Installer,
     previous_manifest: &InstallerManifest,
-    possible_installer_files: &[Utf8PathBuf],
-) -> BTreeSet<NestedInstallerFiles> {
+    possible_installer_files: &[NestedInstallerFilePath],
+) -> NestedInstallerFiles {
     let previous_nested_files = if previous_installer.nested_installer_files.is_empty() {
         &previous_manifest.nested_installer_files
     } else {
         &previous_installer.nested_installer_files
     };
 
-    previous_nested_files
-        .iter()
-        .map(|nested_file| fix_relative_path(nested_file, possible_installer_files))
-        .collect()
+    NestedInstallerFiles::try_from_iter(
+        previous_nested_files
+            .iter()
+            .map(|nested_file| fix_relative_path(nested_file, possible_installer_files)),
+    )
+    .unwrap_or_else(|_| unreachable!("there are no more files than in the previous set"))
 }
 
 /// Points a nested file at the closest matching file in the new zip, as paths often contain the
 /// version.
 fn fix_relative_path(
-    nested_file: &NestedInstallerFiles,
-    possible_installer_files: &[Utf8PathBuf],
-) -> NestedInstallerFiles {
+    nested_file: &NestedInstallerFile,
+    possible_installer_files: &[NestedInstallerFilePath],
+) -> NestedInstallerFile {
     let relative_file_path = nested_file.relative_file_path.normalize();
-    if possible_installer_files.contains(&relative_file_path) {
+    if possible_installer_files
+        .iter()
+        .any(|file_path| **file_path == *relative_file_path)
+    {
         return nested_file.clone();
     }
 
@@ -520,7 +527,7 @@ fn fix_relative_path(
         .min_by_key(|file_path| levenshtein(file_path.as_str(), relative_file_path.as_str()))
         .map_or_else(
             || nested_file.clone(),
-            |file_path| NestedInstallerFiles {
+            |file_path| NestedInstallerFile {
                 relative_file_path: file_path.clone(),
                 ..nested_file.clone()
             },
@@ -529,19 +536,20 @@ fn fix_relative_path(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
-    use camino::Utf8PathBuf;
     use rstest::rstest;
     use winget_types::{
         InstallerManifest,
-        installer::{Architecture, Installer, InstallerType, NestedInstallerFiles},
+        installer::{
+            Architecture, Installer, InstallerType, NestedInstallerFile, NestedInstallerFilePath,
+            NestedInstallerFiles,
+        },
     };
 
     use super::{
         carry_over_installer_type, carry_over_nested_installer, fix_relative_path,
         suggest_release_notes_url,
     };
+    use crate::analysis::placeholder_installer;
 
     #[rstest]
     #[case(
@@ -586,21 +594,30 @@ mod tests {
         );
     }
 
-    fn nested_files(paths: &[&str]) -> BTreeSet<NestedInstallerFiles> {
-        paths
-            .iter()
-            .map(|path| NestedInstallerFiles {
-                relative_file_path: Utf8PathBuf::from(*path),
-                portable_command_alias: None,
-            })
-            .collect()
+    fn path(path: &str) -> NestedInstallerFilePath {
+        path.parse().unwrap()
+    }
+
+    fn nested_files(paths: &[&str]) -> NestedInstallerFiles {
+        NestedInstallerFiles::try_from_iter(
+            paths
+                .iter()
+                .map(|file_path| NestedInstallerFile::new(path(file_path))),
+        )
+        .unwrap()
+    }
+
+    fn installer_manifest() -> InstallerManifest {
+        InstallerManifest::new(
+            "Package.Identifier".parse().unwrap(),
+            "1.0.0".parse().unwrap(),
+        )
     }
 
     fn typed_installer(architecture: Architecture, r#type: InstallerType) -> Installer {
         Installer {
-            architecture,
             r#type: Some(r#type),
-            ..Installer::default()
+            ..placeholder_installer(architecture)
         }
     }
 
@@ -612,7 +629,7 @@ mod tests {
         InstallerManifest {
             r#type: Some(InstallerType::Zip),
             nested_installer_type: InstallerType::Portable.try_into().ok(),
-            installers: vec![
+            installers: [
                 Installer {
                     nested_installer_files: nested_files(&["app-x64/app.exe", "app-x64/cli.exe"]),
                     ..zip_installer(Architecture::X64)
@@ -624,18 +641,16 @@ mod tests {
                     ]),
                     ..zip_installer(Architecture::Arm64)
                 },
-            ],
-            ..InstallerManifest::default()
+            ]
+            .into(),
+            ..installer_manifest()
         }
     }
 
     #[test]
     fn carries_over_nested_files_of_same_architecture() {
         let mut installer = zip_installer(Architecture::Arm64);
-        let possible_files = [
-            Utf8PathBuf::from("app-arm64/app.exe"),
-            Utf8PathBuf::from("app-arm64/cli.exe"),
-        ];
+        let possible_files = [path("app-arm64/app.exe"), path("app-arm64/cli.exe")];
 
         let previous = previous_manifest();
 
@@ -656,7 +671,7 @@ mod tests {
     fn carries_over_root_nested_files() {
         let previous = InstallerManifest {
             nested_installer_files: nested_files(&["app.exe", "cli.exe"]),
-            installers: vec![zip_installer(Architecture::X64)],
+            installers: [zip_installer(Architecture::X64)].into(),
             ..previous_manifest()
         };
         let mut installer = zip_installer(Architecture::X64);
@@ -664,7 +679,7 @@ mod tests {
         carry_over_nested_installer(
             &mut installer,
             &previous,
-            &[Utf8PathBuf::from("app.exe"), Utf8PathBuf::from("cli.exe")],
+            &[path("app.exe"), path("cli.exe")],
         );
 
         assert_eq!(
@@ -678,7 +693,7 @@ mod tests {
         let previous = InstallerManifest {
             nested_installer_type: InstallerType::Msi.try_into().ok(),
             nested_installer_files: nested_files(&["Setup.msi"]),
-            installers: vec![zip_installer(Architecture::X86)],
+            installers: [zip_installer(Architecture::X86)].into(),
             ..previous_manifest()
         };
         let mut installer = zip_installer(Architecture::Neutral);
@@ -686,10 +701,7 @@ mod tests {
         carry_over_nested_installer(
             &mut installer,
             &previous,
-            &[
-                Utf8PathBuf::from("Setup.msi"),
-                Utf8PathBuf::from("setup.exe"),
-            ],
+            &[path("Setup.msi"), path("setup.exe")],
         );
 
         assert_eq!(
@@ -776,12 +788,12 @@ mod tests {
     ) {
         let previous = InstallerManifest {
             r#type: previous_root_type,
-            installers: vec![Installer {
-                architecture: Architecture::X64,
+            installers: [Installer {
                 r#type: previous_installer_type,
-                ..Installer::default()
-            }],
-            ..InstallerManifest::default()
+                ..placeholder_installer(Architecture::X64)
+            }]
+            .into(),
+            ..installer_manifest()
         };
         let mut installer = typed_installer(Architecture::X64, analyzed_type);
 
@@ -793,11 +805,12 @@ mod tests {
     #[test]
     fn carries_over_exe_or_portable_type_of_same_architecture() {
         let previous = InstallerManifest {
-            installers: vec![
+            installers: [
                 typed_installer(Architecture::X64, InstallerType::Exe),
                 typed_installer(Architecture::X86, InstallerType::Portable),
-            ],
-            ..InstallerManifest::default()
+            ]
+            .into(),
+            ..installer_manifest()
         };
         let mut x64 = typed_installer(Architecture::X64, InstallerType::Portable);
         let mut x86 = typed_installer(Architecture::X86, InstallerType::Exe);
@@ -845,18 +858,12 @@ mod tests {
 
     #[test]
     fn fixes_versioned_relative_path() {
-        let possible_files = [
-            Utf8PathBuf::from("app_1.1.0/app.exe"),
-            Utf8PathBuf::from("app_1.1.0/cli.exe"),
-        ];
-        let nested_file = NestedInstallerFiles {
-            relative_file_path: Utf8PathBuf::from("app_1.0.0/cli.exe"),
-            portable_command_alias: None,
-        };
+        let possible_files = [path("app_1.1.0/app.exe"), path("app_1.1.0/cli.exe")];
+        let nested_file = NestedInstallerFile::new(path("app_1.0.0/cli.exe"));
 
         assert_eq!(
             fix_relative_path(&nested_file, &possible_files).relative_file_path,
-            "app_1.1.0/cli.exe"
+            path("app_1.1.0/cli.exe")
         );
     }
 }

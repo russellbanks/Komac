@@ -12,28 +12,29 @@ use quick_xml::{Reader, XmlVersion, events::Event};
 use winget_types::{
     Sha256String,
     installer::{
-        AppsAndFeaturesEntry, Architecture, Capability, FileExtension, InstallationMetadata,
-        Installer, InstallerType, MinimumOSVersion, PackageFamilyName, Platform,
-        RestrictedCapability, UpgradeBehavior,
+        AppsAndFeaturesEntry, Architecture, Capabilities, Capability, FileExtension,
+        FileExtensions, InstallationMetadata, Installer, InstallerType, MinimumOsVersion,
+        PackageFamilyName, Platform, RestrictedCapability, UpgradeBehavior,
     },
 };
 use zip::ZipArchive;
 
 use super::msix_family::utils::{get_install_location, hash_signature, read_manifest};
 use crate::{
-    analysis::{Installers, extensions::MSIX},
+    analysis::{Installers, extensions::MSIX, placeholder_installer},
     traits::AsciiExt,
 };
 
 pub struct Msix {
     appx_manifest: String,
-    pub signature_sha_256: Sha256String,
+    pub signature_sha256: Sha256String,
+    package_family_name: PackageFamilyName,
     pub manifest: Package,
 }
 
 const APPX_MANIFEST_XML: &str = "AppxManifest.xml";
 
-const MSIX_MIN_VERSION: MinimumOSVersion = MinimumOSVersion::new(10, 0, 17763, 0);
+const MSIX_MIN_VERSION: MinimumOsVersion = MinimumOsVersion::new(10, 0, 17763, 0);
 
 impl Msix {
     pub fn new<R: Read + Seek>(reader: R) -> Result<Self> {
@@ -41,7 +42,7 @@ impl Msix {
 
         let appx_manifest = read_manifest(&mut zip, APPX_MANIFEST_XML)?;
 
-        let signature_sha_256 = hash_signature(&mut zip)?;
+        let signature_sha256 = hash_signature(&mut zip)?;
 
         let mut manifest = Package::default();
 
@@ -129,7 +130,8 @@ impl Msix {
                                 .xml10_content()
                                 .trim_start_matches('.'),
                         ) {
-                            manifest
+                            // A manifest can't have any more file extensions once this is full
+                            let _ = manifest
                                 .file_type_association
                                 .supported_file_types
                                 .insert(extension);
@@ -152,11 +154,10 @@ impl Msix {
                                 {
                                     manifest
                                         .capabilities
-                                        .restricted
-                                        .insert(restricted_capability);
+                                        .insert_restricted(restricted_capability);
                                 }
                             } else if let Ok(capability) = capability.parse::<Capability>() {
-                                manifest.capabilities.unrestricted.insert(capability);
+                                manifest.capabilities.insert(capability);
                             }
                         }
                     }
@@ -173,9 +174,13 @@ impl Msix {
             manifest.identity.processor_architecture = Architecture::Neutral.to_string();
         }
 
+        let package_family_name =
+            PackageFamilyName::new(&manifest.identity.name, &manifest.identity.publisher)?;
+
         Ok(Self {
             appx_manifest,
-            signature_sha_256,
+            signature_sha256,
+            package_family_name,
             manifest,
         })
     }
@@ -217,38 +222,39 @@ impl Installers for Msix {
                         .map(|target_device_family| target_device_family.min_version)
                         .min()
                 }),
-            architecture: self.architecture(),
             r#type: if is_appx {
                 Some(InstallerType::Appx)
             } else {
                 Some(InstallerType::Msix)
             },
-            signature_sha_256: Some(self.signature_sha_256.clone()),
+            signature_sha256: Some(self.signature_sha256),
             upgrade_behavior: Some(UpgradeBehavior::Install),
             file_extensions: self
                 .manifest
                 .file_type_association
                 .supported_file_types
                 .clone(),
-            package_family_name: Some(self.manifest.package_family_name()),
-            capabilities: self.manifest.capabilities.unrestricted.clone(),
-            restricted_capabilities: self.manifest.capabilities.restricted.clone(),
-            apps_and_features_entries: AppsAndFeaturesEntry::builder()
-                .display_name(&self.manifest.properties.display_name)
-                .publisher(&self.manifest.properties.publisher_display_name)
-                .display_version(&self.manifest.identity.version)
-                .build()
-                .into(),
+            package_family_name: Some(self.package_family_name),
+            capabilities: self.manifest.capabilities,
+            apps_and_features_entries: [AppsAndFeaturesEntry {
+                display_name: self.manifest.properties.display_name.parse().ok(),
+                publisher: self.manifest.properties.publisher_display_name.parse().ok(),
+                display_version: self.manifest.identity.version.parse().ok(),
+                ..AppsAndFeaturesEntry::default()
+            }]
+            .into(),
             installation_metadata: InstallationMetadata::new_install_location(
                 get_install_location(
                     &self.manifest.identity.name,
-                    &self.manifest.identity.publisher,
+                    self.package_family_name.publisher_id(),
                     &self.manifest.identity.version,
                     &self.manifest.identity.processor_architecture,
                     &self.manifest.identity.resource_id,
-                ),
+                )
+                .try_into()
+                .ok(),
             ),
-            ..Installer::default()
+            ..placeholder_installer(self.architecture())
         }]
     }
 }
@@ -259,17 +265,12 @@ pub struct Package {
     identity: Identity,
     properties: Properties,
     dependencies: Dependencies,
+    /// <https://learn.microsoft.com/uwp/schemas/appxpackage/uapmanifestschema/element-capabilities>
     capabilities: Capabilities,
     file_type_association: FileTypeAssociation,
 }
 
 impl Package {
-    #[must_use]
-    #[inline]
-    pub fn package_family_name(&self) -> PackageFamilyName {
-        PackageFamilyName::new(&self.identity.name, &self.identity.publisher)
-    }
-
     /// Returns an iterator of [`TargetDeviceFamily`].
     #[inline]
     pub fn target_device_families(&self) -> impl Iterator<Item = &TargetDeviceFamily> {
@@ -304,7 +305,7 @@ pub struct Dependencies {
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub struct TargetDeviceFamily {
     name: Platform,
-    min_version: MinimumOSVersion,
+    min_version: MinimumOsVersion,
 }
 
 impl TargetDeviceFamily {
@@ -312,21 +313,14 @@ impl TargetDeviceFamily {
     #[must_use]
     #[inline]
     pub const fn is_windows_desktop(&self) -> bool {
-        self.name.contains(Platform::WINDOWS_DESKTOP)
+        matches!(self.name, Platform::WindowsDesktop)
     }
-}
-
-/// <https://learn.microsoft.com/uwp/schemas/appxpackage/uapmanifestschema/element-capabilities>
-#[derive(Clone, Default)]
-pub struct Capabilities {
-    restricted: BTreeSet<RestrictedCapability>,
-    unrestricted: BTreeSet<Capability>,
 }
 
 /// <https://learn.microsoft.com/uwp/schemas/appxpackage/uapmanifestschema/element-uap-filetypeassociation>
 #[derive(Clone, Default)]
 pub struct FileTypeAssociation {
-    supported_file_types: BTreeSet<FileExtension>,
+    supported_file_types: FileExtensions,
 }
 
 #[cfg(test)]
@@ -334,7 +328,10 @@ mod tests {
     use std::io::Cursor;
 
     use rstest::rstest;
-    use winget_types::installer::{Architecture, InstallationMetadata};
+    use winget_types::{
+        installer::{Architecture, InstallationMetadata},
+        package_family_name::PublisherId,
+    };
 
     use super::{Msix, get_install_location};
     use crate::analysis::{
@@ -354,13 +351,17 @@ mod tests {
         assert_eq!(installer.architecture, expected);
         assert_eq!(
             installer.installation_metadata,
-            InstallationMetadata::new_install_location(get_install_location(
-                "Test",
-                "CN=Test",
-                "1.0.0.0",
-                expected.as_str(),
-                ""
-            ))
+            InstallationMetadata::new_install_location(
+                get_install_location(
+                    "Test",
+                    &PublisherId::from_publisher("CN=Test").unwrap(),
+                    "1.0.0.0",
+                    expected.as_str(),
+                    ""
+                )
+                .try_into()
+                .ok()
+            )
         );
     }
 }

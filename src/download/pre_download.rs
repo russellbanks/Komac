@@ -3,7 +3,7 @@ use std::{borrow::Cow, fmt};
 use camino::Utf8Path;
 use reqwest::{Client, ClientBuilder, Response, header::HeaderValue, redirect::Policy};
 use uuid::Uuid;
-use winget_types::installer::VALID_FILE_EXTENSIONS;
+use winget_types::{installer::VALID_FILE_EXTENSIONS, url::HttpUrl};
 
 use crate::{github::GITHUB_HOST, manifests::Url};
 
@@ -109,19 +109,21 @@ impl PreDownload {
 
         // Only if the URL is currently HTTP
         if self.0.scheme() == HTTP {
-            // Set the scheme to HTTPS
-            self.0.set_scheme(HTTPS).unwrap_or_else(|()| unreachable!());
+            let mut https_url = self.0.as_url().clone();
+            https_url
+                .set_scheme(HTTPS)
+                .unwrap_or_else(|()| unreachable!());
 
-            // Check if the HTTPS equivalent is reachable
+            // Only use the HTTPS equivalent if it's reachable
             if client
-                .head((**self.0).clone())
+                .head(https_url.clone())
                 .send()
                 .await
                 .and_then(Response::error_for_status)
-                .is_err()
+                .is_ok()
+                && let Ok(https_url) = HttpUrl::try_from(https_url)
             {
-                // Change it back to HTTP if it failed
-                self.0.set_scheme(HTTP).unwrap_or_else(|()| unreachable!());
+                *self.0.inner_mut() = https_url;
             }
         }
     }
@@ -150,8 +152,9 @@ impl PreDownload {
                 if let Err(error) = limited_redirect_client.head(self.as_str()).send().await
                     && error.is_redirect()
                     && let Some(final_url) = error.url()
+                    && let Ok(final_url) = HttpUrl::try_from(final_url.clone())
                 {
-                    **self.0 = final_url.clone();
+                    *self.0.inner_mut() = final_url;
                 }
             }
         }

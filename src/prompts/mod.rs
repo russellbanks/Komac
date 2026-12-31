@@ -1,52 +1,91 @@
-use std::{fmt::Display, ops::BitOr, process};
+use std::{fmt, process};
 
-use bitflags::Flags;
 use inquire::{InquireError, MultiSelect, Select, error::InquireResult};
-use winget_types::installer::UpgradeBehavior;
+use winget_types::{
+    enumset::{EnumSet, EnumSetType},
+    installer::{InstallMode, UpgradeBehavior},
+};
 
-use crate::traits::Name;
+use crate::{i18n::fl, traits::Name};
 
 pub mod list;
 pub mod text;
 
-pub trait AllItems {
-    type Item: Display;
+/// A value that can be picked from a list of all the values of its type
+pub trait Choice: Copy {
+    /// Returns every value that can be picked
+    fn all() -> impl IntoIterator<Item = Self>;
 
-    fn all() -> impl IntoIterator<Item = Self::Item>;
+    /// Returns the translated label of this value
+    fn label(self) -> String;
 }
 
-impl AllItems for UpgradeBehavior {
-    type Item = Self;
+impl Choice for UpgradeBehavior {
+    fn all() -> impl IntoIterator<Item = Self> {
+        [Self::Install, Self::UninstallPrevious, Self::Deny]
+    }
 
-    fn all() -> impl IntoIterator<Item = Self::Item> {
-        [
-            Self::Item::Install,
-            Self::Item::UninstallPrevious,
-            Self::Item::Deny,
-        ]
+    fn label(self) -> String {
+        match self {
+            Self::Install => fl!("field-upgrade-behavior", "install"),
+            Self::UninstallPrevious => fl!("field-upgrade-behavior", "uninstall-previous"),
+            Self::Deny => fl!("field-upgrade-behavior", "deny"),
+            _ => self.to_string(),
+        }
+    }
+}
+
+impl Choice for InstallMode {
+    fn all() -> impl IntoIterator<Item = Self> {
+        EnumSet::all()
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::Interactive => fl!("field-install-modes", "interactive"),
+            Self::Silent => fl!("field-install-modes", "silent"),
+            Self::SilentWithProgress => fl!("field-install-modes", "silent-with-progress"),
+            _ => self.to_string(),
+        }
+    }
+}
+
+/// Displays a [`Choice`] with its label, as inquire shows an option with its [`Display`]
+/// implementation.
+///
+/// [`Display`]: fmt::Display
+struct Labelled<T>(T);
+
+impl<T: Choice> fmt::Display for Labelled<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0.label())
     }
 }
 
 pub fn radio_prompt<T>() -> InquireResult<T>
 where
-    T: Name + AllItems<Item = T> + Display,
+    T: Name + Choice,
 {
     Select::new(
         &format!("{}:", T::name()),
-        <T as AllItems>::all().into_iter().collect(),
+        T::all().into_iter().map(Labelled).collect(),
     )
     .prompt()
+    .map(|Labelled(item)| item)
     .map_err(handle_inquire_error)
 }
 
-pub fn check_prompt<T>() -> InquireResult<T>
+pub fn check_prompt<T>() -> InquireResult<EnumSet<T>>
 where
-    T: Name + Flags + Display + BitOr<Output = T> + Copy,
+    T: Name + Choice + EnumSetType,
 {
-    MultiSelect::new(&format!("{}:", T::name()), T::all().iter().collect())
-        .prompt()
-        .map(|items| items.iter().fold(T::empty(), |flags, flag| flags | *flag))
-        .map_err(handle_inquire_error)
+    MultiSelect::new(
+        &format!("{}:", T::name()),
+        T::all().into_iter().map(Labelled).collect(),
+    )
+    .prompt()
+    .map(|items| items.into_iter().map(|Labelled(item)| item).collect())
+    .map_err(handle_inquire_error)
 }
 
 /// Inquire captures Ctrl+C and returns an error. This will instead exit normally if the prompt is

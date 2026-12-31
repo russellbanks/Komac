@@ -8,9 +8,10 @@ use std::fmt;
 pub use downloader::Downloader;
 pub use downloads::Downloads;
 pub use file::DownloadedFile;
-use jiff::{civil::Date, fmt::rfc2822};
+use jiff::fmt::rfc2822;
 pub use pre_download::PreDownload;
 use reqwest::{Response, header::LAST_MODIFIED};
+use winget_types::installer::ReleaseDate;
 
 use crate::manifests::Url;
 
@@ -38,21 +39,15 @@ impl Download {
         &self.url
     }
 
-    /// Returns a mutable reference to the download's [`Url`].
-    #[inline]
-    pub const fn url_mut(&mut self) -> &mut Url {
-        &mut self.url
-    }
-
-    /// Returns the last modified response header as a [`Date`].
-    pub fn last_modified(&self) -> Option<Date> {
+    /// Returns the last modified response header as a [`ReleaseDate`].
+    pub fn last_modified(&self) -> Option<ReleaseDate> {
         self.response.as_ref().and_then(|response| {
             response
                 .headers()
                 .get(LAST_MODIFIED)
                 .and_then(|last_modified| last_modified.to_str().ok())
                 .and_then(|last_modified| rfc2822::parse(last_modified).ok())
-                .map(|date_time| date_time.date())
+                .and_then(|date_time| date_time.date().try_into().ok())
         })
     }
 

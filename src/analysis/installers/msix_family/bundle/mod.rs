@@ -23,7 +23,7 @@ use super::{
 use crate::analysis::Installers;
 
 pub struct MsixBundle {
-    pub signature_sha_256: Sha256String,
+    pub signature_sha256: Sha256String,
     pub package_family_name: PackageFamilyName,
     pub msix_files: Vec<Msix>,
 }
@@ -36,7 +36,7 @@ impl MsixBundle {
 
         let appx_bundle_manifest = read_manifest(&mut zip, APPX_BUNDLE_MANIFEST_PATH)?;
 
-        let signature_sha_256 = hash_signature(&mut zip)?;
+        let signature_sha256 = hash_signature(&mut zip)?;
 
         let mut bundle = Bundle::default();
 
@@ -60,7 +60,7 @@ impl MsixBundle {
         }
 
         let package_family_name =
-            PackageFamilyName::new(bundle.identity.name(), bundle.identity.publisher());
+            PackageFamilyName::new(bundle.identity.name(), bundle.identity.publisher())?;
 
         Ok(Self {
             msix_files: bundle
@@ -87,7 +87,7 @@ impl MsixBundle {
                     Msix::new(BufReader::new(temp_file))
                 })
                 .collect::<Result<Vec<_>>>()?,
-            signature_sha_256,
+            signature_sha256,
             package_family_name,
         })
     }
@@ -98,8 +98,8 @@ impl Installers for MsixBundle {
         self.msix_files
             .iter()
             .map(|msix| Installer {
-                signature_sha_256: Some(self.signature_sha_256.clone()),
-                package_family_name: Some(self.package_family_name.clone()),
+                signature_sha256: Some(self.signature_sha256),
+                package_family_name: Some(self.package_family_name),
                 ..msix.installers().swap_remove(0)
             })
             .collect::<Vec<_>>()

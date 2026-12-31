@@ -3,7 +3,7 @@ use std::{fs::File, io, num::NonZeroU32};
 use anstream::println;
 use camino::Utf8PathBuf;
 use clap::Parser;
-use color_eyre::Result;
+use color_eyre::{Result, eyre::bail};
 use indicatif::ProgressBar;
 use inquire::MultiSelect;
 use itertools::Itertools;
@@ -204,6 +204,14 @@ impl Submit {
                 }
                 ManifestType::Locale => Manifest::Locale(serde_yaml::from_str(&manifest)?),
                 ManifestType::Version => Manifest::Version(serde_yaml::from_str(&manifest)?),
+                manifest_type => bail!(
+                    "{}",
+                    fl!(
+                        "error-unsupported-manifest-type",
+                        manifest_type = manifest_type.as_str(),
+                        path = path.as_str()
+                    )
+                ),
             },
         )
     }

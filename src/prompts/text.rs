@@ -8,15 +8,9 @@ use inquire::{
 };
 use winget_types::{
     LanguageTag, PackageIdentifier, PackageVersion,
-    installer::{
-        PortableCommandAlias,
-        switches::{CustomSwitch, SilentSwitch, SilentWithProgressSwitch},
-    },
+    installer::{PortableCommandAlias, switches::CustomSwitch},
     locale::{
         Author, Copyright, Description, License, Moniker, PackageName, Publisher, ShortDescription,
-    },
-    url::{
-        CopyrightUrl, LicenseUrl, PackageUrl, PublisherSupportUrl, PublisherUrl, ReleaseNotesUrl,
     },
 };
 
@@ -78,18 +72,6 @@ impl TextPrompt for License {
     }
 }
 
-impl TextPrompt for SilentSwitch {
-    fn help_message() -> Option<String> {
-        Some(fl!("field-silent-switch", "help"))
-    }
-}
-
-impl TextPrompt for SilentWithProgressSwitch {
-    fn help_message() -> Option<String> {
-        Some(fl!("field-silent-with-progress-switch", "help"))
-    }
-}
-
 impl TextPrompt for CustomSwitch {
     fn help_message() -> Option<String> {
         Some(fl!("field-custom-switch", "help"))
@@ -104,25 +86,50 @@ impl TextPrompt for Copyright {
 
 impl TextPrompt for Author {}
 
-impl TextPrompt for PublisherUrl {}
-
 impl TextPrompt for PackageName {
     fn help_message() -> Option<String> {
         Some(fl!("field-package-name", "help"))
     }
 }
 
-impl TextPrompt for PackageUrl {}
-
-impl TextPrompt for LicenseUrl {}
-
-impl TextPrompt for PublisherSupportUrl {}
-
-impl TextPrompt for CopyrightUrl {}
-
-impl TextPrompt for ReleaseNotesUrl {}
-
 impl TextPrompt for PortableCommandAlias {}
+
+/// The text that a prompt shows for the manifest field it asks for
+pub struct TextField {
+    name: String,
+    help_message: Option<String>,
+    placeholder: Option<String>,
+}
+
+impl TextField {
+    /// Creates a field from its translated name.
+    ///
+    /// This is for a field whose type doesn't implement [`TextPrompt`], as other fields have the
+    /// same type.
+    pub const fn new(name: String) -> Self {
+        Self {
+            name,
+            help_message: None,
+            placeholder: None,
+        }
+    }
+
+    /// Sets the translated help message shown below the prompt
+    pub fn with_help_message(self, help_message: String) -> Self {
+        Self {
+            help_message: Some(help_message),
+            ..self
+        }
+    }
+
+    fn of<T: TextPrompt>() -> Self {
+        Self {
+            name: T::name(),
+            help_message: T::help_message(),
+            placeholder: T::placeholder(),
+        }
+    }
+}
 
 pub fn optional_prompt<T, U>(parameter: Option<T>, default: Option<U>) -> InquireResult<Option<T>>
 where
@@ -130,10 +137,23 @@ where
     <T as FromStr>::Err: Display + Debug + Sync + Send + 'static,
     U: AsRef<str>,
 {
+    optional_field_prompt(&TextField::of::<T>(), parameter, default)
+}
+
+pub fn optional_field_prompt<T, U>(
+    field: &TextField,
+    parameter: Option<T>,
+    default: Option<U>,
+) -> InquireResult<Option<T>>
+where
+    T: FromStr,
+    <T as FromStr>::Err: Display + Debug + Sync + Send + 'static,
+    U: AsRef<str>,
+{
     if let Some(value) = parameter {
         Ok(Some(value))
     } else {
-        let message = format!("{}:", T::name());
+        let message = format!("{}:", field.name);
         let mut prompt = Text::new(&message).with_validator(|input: &str| {
             if input.is_empty() {
                 Ok(Validation::Valid)
@@ -144,12 +164,10 @@ where
                 }
             }
         });
-        let help_message = T::help_message();
-        if let Some(help_message) = &help_message {
+        if let Some(help_message) = &field.help_message {
             prompt = prompt.with_help_message(help_message);
         }
-        let placeholder = T::placeholder();
-        if let Some(placeholder) = &placeholder {
+        if let Some(placeholder) = &field.placeholder {
             prompt = prompt.with_placeholder(placeholder);
         }
         let default = default.as_ref().map(U::as_ref);
@@ -173,21 +191,31 @@ where
     <T as FromStr>::Err: ToString,
     U: AsRef<str>,
 {
+    required_field_prompt(&TextField::of::<T>(), parameter, default)
+}
+
+pub fn required_field_prompt<T, U>(
+    field: &TextField,
+    parameter: Option<T>,
+    default: Option<U>,
+) -> InquireResult<T>
+where
+    T: FromStr,
+    <T as FromStr>::Err: ToString,
+    U: AsRef<str>,
+{
     if let Some(value) = parameter {
         Ok(value)
     } else {
-        let message = T::name();
         let mut prompt =
-            Text::new(&message).with_validator(|input: &str| match input.parse::<T>() {
+            Text::new(&field.name).with_validator(|input: &str| match input.parse::<T>() {
                 Ok(_) => Ok(Validation::Valid),
                 Err(error) => Ok(Validation::Invalid(error.into())),
             });
-        let help_message = T::help_message();
-        if let Some(help_message) = &help_message {
+        if let Some(help_message) = &field.help_message {
             prompt = prompt.with_help_message(help_message);
         }
-        let placeholder = T::placeholder();
-        if let Some(placeholder) = &placeholder {
+        if let Some(placeholder) = &field.placeholder {
             prompt = prompt.with_placeholder(placeholder);
         }
         let default = default.as_ref().map(U::as_ref);

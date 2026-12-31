@@ -2,6 +2,7 @@ use std::{collections::BTreeSet, fmt::Display, str::FromStr};
 
 use inquire::{Text, validator::Validation};
 use winget_types::{
+    BoundedSet,
     installer::{Command, FileExtension, InstallerReturnCode, Protocol},
     locale::Tag,
 };
@@ -9,8 +10,6 @@ use winget_types::{
 use crate::{i18n::fl, prompts::handle_inquire_error, traits::Name};
 
 pub trait ListPrompt: Name {
-    const MAX_ITEMS: u16;
-
     /// Returns the translated name of a list of these fields
     fn plural_name() -> String {
         Self::name()
@@ -21,8 +20,6 @@ pub trait ListPrompt: Name {
 }
 
 impl ListPrompt for InstallerReturnCode {
-    const MAX_ITEMS: u16 = 16;
-
     fn plural_name() -> String {
         fl!("field-installer-return-code", "plural")
     }
@@ -33,8 +30,6 @@ impl ListPrompt for InstallerReturnCode {
 }
 
 impl ListPrompt for Protocol {
-    const MAX_ITEMS: u16 = 16;
-
     fn plural_name() -> String {
         fl!("field-protocol", "plural")
     }
@@ -45,8 +40,6 @@ impl ListPrompt for Protocol {
 }
 
 impl ListPrompt for FileExtension {
-    const MAX_ITEMS: u16 = 512;
-
     fn plural_name() -> String {
         fl!("field-file-extension", "plural")
     }
@@ -57,16 +50,12 @@ impl ListPrompt for FileExtension {
 }
 
 impl ListPrompt for Tag {
-    const MAX_ITEMS: u16 = 16;
-
     fn help_message() -> String {
         fl!("field-tag", "help")
     }
 }
 
 impl ListPrompt for Command {
-    const MAX_ITEMS: u16 = 16;
-
     fn plural_name() -> String {
         fl!("field-command", "plural")
     }
@@ -76,7 +65,9 @@ impl ListPrompt for Command {
     }
 }
 
-pub fn list_prompt<T>() -> color_eyre::Result<BTreeSet<T>>
+/// Prompts for a list with at most `MAX` items, which is inferred from the manifest field that the
+/// list is for.
+pub fn list_prompt<T, const MAX: usize>() -> color_eyre::Result<BoundedSet<T, MAX>>
 where
     T: FromStr + ListPrompt + Ord,
     <T as FromStr>::Err: Display,
@@ -91,14 +82,9 @@ where
                 .filter(|str| !str.is_empty())
                 .collect::<BTreeSet<_>>();
             let items_len = items.len();
-            if items_len > T::MAX_ITEMS as usize {
+            if items_len > MAX {
                 return Ok(Validation::Invalid(
-                    fl!(
-                        "prompt-too-many-items",
-                        max = T::MAX_ITEMS,
-                        count = items_len
-                    )
-                    .into(),
+                    fl!("prompt-too-many-items", max = MAX, count = items_len).into(),
                 ));
             }
             for item in items {
@@ -113,5 +99,5 @@ where
         .split(|char| DELIMITERS.contains(&char))
         .flat_map(T::from_str)
         .collect::<BTreeSet<_>>();
-    Ok(items)
+    Ok(items.try_into()?)
 }

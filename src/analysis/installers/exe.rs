@@ -6,12 +6,15 @@ use winget_types::installer::{Installer, InstallerType};
 
 use super::{super::Installers, AdvancedInstaller, Burn, Nsis, Squirrel};
 use crate::{
-    analysis::installers::{
-        advanced::AdvancedInstallerError,
-        burn::BurnError,
-        nsis::NsisError,
-        pe::{PE, VSVersionInfo},
-        squirrel::SquirrelError,
+    analysis::{
+        installers::{
+            advanced::AdvancedInstallerError,
+            burn::BurnError,
+            nsis::NsisError,
+            pe::{PE, VSVersionInfo},
+            squirrel::SquirrelError,
+        },
+        placeholder_installer,
     },
     traits::{AsciiExt, IntoWingetArchitecture},
 };
@@ -125,7 +128,6 @@ impl Exe {
 
         Ok(Self {
             r#type: ExeType::Generic(Box::new(Installer {
-                architecture: pe.winget_architecture(),
                 r#type: if string_table.is_some_and(|mut table| {
                     [ORIGINAL_FILENAME, FILE_DESCRIPTION]
                         .into_iter()
@@ -140,7 +142,7 @@ impl Exe {
                 } else {
                     Some(InstallerType::Portable)
                 },
-                ..Installer::default()
+                ..placeholder_installer(pe.winget_architecture())
             })),
             legal_copyright,
             product_name,

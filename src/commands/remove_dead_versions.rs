@@ -14,7 +14,7 @@ use secrecy::SecretString;
 use tokio::{sync::mpsc, try_join};
 use winget_types::{
     ManifestTypeWithLocale, PackageIdentifier, PackageVersion, installer::InstallerManifest,
-    url::DecodedUrl,
+    url::HttpUrl,
 };
 
 use crate::{
@@ -230,7 +230,7 @@ impl RemoveDeadVersions {
         Ok(())
     }
 
-    fn get_deletion_reason(url_statuses: &[(DecodedUrl, StatusCode)]) -> Result<String> {
+    fn get_deletion_reason(url_statuses: &[(HttpUrl, StatusCode)]) -> Result<String> {
         let mut deletion_reason = String::from("All InstallerUrls returned ");
         if let Ok(status) = url_statuses
             .iter()
@@ -263,7 +263,7 @@ async fn confirm_removal(
         .await?
         && pull_request.is_open()
     {
-        let created_at = pull_request.created_at.to_zoned(TimeZone::UTC);
+        let created_at = pull_request.created_at.to_zoned_datetime(TimeZone::UTC);
         println!(
             "{}",
             fl!(

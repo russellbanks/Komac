@@ -20,7 +20,6 @@ use std::{
     io::{Read, Seek},
 };
 
-use camino::Utf8PathBuf;
 use color_eyre::eyre::{OptionExt, Result};
 pub use error::NsisError;
 use itertools::Itertools;
@@ -52,7 +51,10 @@ use super::{
     utils::{RELATIVE_PROGRAM_FILES_64, RELATIVE_TEMP_FOLDER},
 };
 use crate::{
-    analysis::{Installers, installers::nsis::first_header::finder::FirstHeaderFinder},
+    analysis::{
+        Installers, installers::nsis::first_header::finder::FirstHeaderFinder,
+        placeholder_installer,
+    },
     traits::{FromMachine, IntoWingetArchitecture},
 };
 
@@ -275,7 +277,10 @@ fn extract_to_temp_file<R: Read + Seek>(files: &mut Files<R>, position: u64) -> 
 
 impl Installers for Nsis {
     fn installers(&self) -> Vec<Installer> {
-        let product_code = self.registry.product_code();
+        let product_code = self
+            .registry
+            .product_code()
+            .and_then(|code| code.parse().ok());
         let display_name = self.display_name();
         let publisher = self.registry.get_value_by_name("Publisher");
         let display_version = self.registry.get_value_by_name("DisplayVersion");
@@ -285,7 +290,6 @@ impl Installers for Nsis {
                 .tag()
                 .parse::<LanguageTag>()
                 .ok(),
-            architecture: self.architecture,
             r#type: if self.is_portable {
                 Some(InstallerType::Portable)
             } else {
@@ -295,18 +299,19 @@ impl Installers for Nsis {
                 .install_directory
                 .as_deref()
                 .and_then(Scope::from_install_directory),
-            product_code: product_code.map(str::to_owned),
+            product_code: product_code.clone(),
             apps_and_features_entries: if display_name.is_some()
                 || publisher.is_some()
                 || display_version.is_some()
             {
-                AppsAndFeaturesEntry::builder()
-                    .maybe_display_name(display_name.cloned())
-                    .maybe_publisher(publisher.cloned())
-                    .maybe_display_version(display_version.cloned())
-                    .maybe_product_code(product_code)
-                    .build()
-                    .into()
+                [AppsAndFeaturesEntry {
+                    display_name: display_name.and_then(|name| name.parse().ok()),
+                    publisher: publisher.and_then(|publisher| publisher.parse().ok()),
+                    display_version: display_version.and_then(|version| version.parse().ok()),
+                    product_code,
+                    ..AppsAndFeaturesEntry::default()
+                }]
+                .into()
             } else {
                 AppsAndFeaturesEntries::new()
             },
@@ -320,9 +325,9 @@ impl Installers for Nsis {
                                 .eq_ignore_ascii_case(RELATIVE_TEMP_FOLDER)
                         })
                     })
-                    .map(|path| Utf8PathBuf::from(path.as_str())),
+                    .and_then(|path| path.to_path_buf().try_into().ok()),
             ),
-            ..Installer::default()
+            ..placeholder_installer(self.architecture)
         };
 
         vec![installer]

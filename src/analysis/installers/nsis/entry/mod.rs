@@ -658,7 +658,9 @@ impl Entry {
                 let name = state.get_string(name_offset);
                 // NSIS uses `u64::MAX` to represent no date. This is past the maximum timestamp, so it
                 // becomes `None`, as does any other date that is out of range.
-                let date = Timestamp::try_from(FileTime::new(datetime.get())).ok();
+                let date =
+                    Timestamp::from_nanosecond(FileTime::new(datetime.get()).to_unix_time_nanos())
+                        .ok();
                 if let Some(date) = date {
                     debug!(r#"ExtractFile: "{name}" {date}"#);
                 } else {

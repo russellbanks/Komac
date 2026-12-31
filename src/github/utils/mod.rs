@@ -12,7 +12,7 @@ pub use package_path::PackagePath;
 use rand::RngExt;
 use uuid::Uuid;
 use winget_types::{
-    LanguageTag, Manifest, ManifestType, PackageIdentifier, PackageVersion, url::DecodedUrl,
+    LanguageTag, Manifest, ManifestType, PackageIdentifier, PackageVersion, url::HttpUrl,
 };
 
 use crate::update_state::UpdateState;
@@ -65,6 +65,7 @@ pub fn is_manifest_file<M: Manifest>(
                 })
             })
         }
+        _ => false,
     }
 }
 
@@ -73,7 +74,7 @@ pub fn pull_request_body(
     #[builder(default)] issue_resolves: &[NonZeroU32],
     alternative_text: Option<&str>,
     created_with: Option<&str>,
-    created_with_url: Option<&DecodedUrl>,
+    created_with_url: Option<&HttpUrl>,
 ) -> String {
     const FRUITS: [&str; 16] = [
         "apple",
@@ -163,7 +164,7 @@ pub fn commit_title(
 mod tests {
     use winget_types::{
         DefaultLocaleManifest, InstallerManifest, LanguageTag, LocaleManifest, PackageIdentifier,
-        VersionManifest, icu_locale::langid,
+        VersionManifest,
     };
 
     use super::is_manifest_file;
@@ -191,7 +192,7 @@ mod tests {
         assert!(is_manifest_file::<DefaultLocaleManifest>(
             "Package.Identifier.locale.en-US.yaml",
             &"Package.Identifier".parse::<PackageIdentifier>().unwrap(),
-            Some(&LanguageTag::new(langid!("en-US"))),
+            Some(&"en-US".parse::<LanguageTag>().unwrap()),
         ))
     }
 
@@ -200,7 +201,7 @@ mod tests {
         assert!(!is_manifest_file::<DefaultLocaleManifest>(
             "Package.Identifier.locale.en-US.yaml",
             &"Package.Identifier".parse::<PackageIdentifier>().unwrap(),
-            Some(&LanguageTag::new(langid!("zh-CN"))),
+            Some(&"zh-CN".parse::<LanguageTag>().unwrap()),
         ))
     }
 
@@ -209,7 +210,7 @@ mod tests {
         assert!(is_manifest_file::<LocaleManifest>(
             "Package.Identifier.locale.zh-CN.yaml",
             &"Package.Identifier".parse::<PackageIdentifier>().unwrap(),
-            Some(&LanguageTag::new(langid!("en-US"))),
+            Some(&"en-US".parse::<LanguageTag>().unwrap()),
         ))
     }
 
@@ -218,7 +219,7 @@ mod tests {
         assert!(!is_manifest_file::<LocaleManifest>(
             "Package.Identifier.locale.en-US.yaml",
             &"Package.Identifier".parse::<PackageIdentifier>().unwrap(),
-            Some(&LanguageTag::new(langid!("en-US"))),
+            Some(&"en-US".parse::<LanguageTag>().unwrap()),
         ))
     }
 

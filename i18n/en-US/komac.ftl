@@ -27,6 +27,9 @@ field-installer-return-code = Installer return code
     .plural = Installer return codes
     .help = List of additional non-zero installer success exit codes other than known default values by winget
 field-install-modes = Install modes
+    .interactive = Interactive
+    .silent = Silent
+    .silent-with-progress = Silent with progress
 field-language-tag = Language tag
     .help = Example: en-US
 field-license = License
@@ -59,6 +62,9 @@ field-silent-with-progress-switch = Silent with progress switch
 field-tag = Tag
     .help = Example: zip, c++, photos, OBS
 field-upgrade-behavior = Upgrade behavior
+    .install = Install
+    .uninstall-previous = Uninstall previous
+    .deny = Deny
 
 ## Prompts
 
@@ -183,6 +189,8 @@ error-invalid-repository = expected a GitHub repository in the form `owner/name`
 error-package-not-found = { $identifier } does not exist in { $upstream }
 # $manifest_type is the manifest's type as written in its ManifestType field, such as "installer"
 error-manifest-not-found = No { $manifest_type } manifest was found in { $path }
+# $manifest_type is the manifest's type as written in its ManifestType field, such as "installer"
+error-unsupported-manifest-type = { $path } is an unsupported type of manifest: { $manifest_type }
 error-no-valid-files = No valid files were found for { $path }
 error-version-not-found = { $identifier } version { $version } does not exist in { $upstream }
 error-replacement-version-not-found = Replacement version { $version } does not exist in { $upstream }. The closest version is { $closest }

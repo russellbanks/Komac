@@ -12,8 +12,8 @@ use sevenz_rust2::{ArchiveReader, Password};
 use thiserror::Error;
 use tracing::{debug, warn};
 use winget_types::installer::{
-    AppsAndFeaturesEntry, ExpectedReturnCode, Installer, InstallerReturnCode, InstallerType,
-    ReturnResponse, Switches,
+    AppsAndFeaturesEntry, DisplayVersion, ExpectedReturnCode, Installer, InstallerReturnCode,
+    InstallerType, ReturnCodes, ReturnResponse, Switches,
 };
 use zerocopy::IntoBytes;
 
@@ -106,26 +106,21 @@ impl Installers for AdvancedInstaller {
         self.installers
             .iter()
             .map(|msi| {
-                let mut installer = msi.installers().into_iter().next().unwrap_or_default();
+                let mut installer = msi.installers().swap_remove(0);
                 installer.r#type = Some(InstallerType::Exe);
 
                 // https://www.advancedinstaller.com/user-guide/exe-setup-file.html#proprietary-command-line-switches-for-the-exe-setup
-                installer.switches = Switches::builder()
-                    .silent("/exenoui /quiet".parse().unwrap())
-                    .silent_with_progress("/exenoui /passive".parse().unwrap())
-                    .install_location(r#"APPDIR="<INSTALLPATH>""#.parse().unwrap())
-                    .log(r#"/log "<LOGPATH>""#.parse().unwrap())
-                    .custom(installer.switches.custom().cloned().map_or_else(
-                        || "/norestart".parse().unwrap(),
-                        |mut custom| {
-                            custom.push("/norestart");
-                            custom
-                        },
-                    ))
-                    .build();
+                installer.switches = Switches {
+                    silent: Some("/exenoui /quiet".parse().unwrap()),
+                    silent_with_progress: Some("/exenoui /passive".parse().unwrap()),
+                    install_location: Some(r#"APPDIR="<INSTALLPATH>""#.parse().unwrap()),
+                    log: Some(r#"/log "<LOGPATH>""#.parse().unwrap()),
+                    custom: Some("/norestart".parse().unwrap()),
+                    ..Switches::default()
+                };
 
                 // https://www.advancedinstaller.com/user-guide/exe-setup-file.html#return-code
-                installer.expected_return_codes = expected_return_codes().into();
+                installer.return_codes = ReturnCodes::try_new([], expected_return_codes()).unwrap();
 
                 // If the MSI is hidden, there's another ARP entry that shares some values
                 if msi
@@ -136,17 +131,24 @@ impl Installers for AdvancedInstaller {
                 {
                     let product_code = format!(
                         "{} {}",
-                        template.display_name().unwrap_or_default(),
-                        template.display_version().unwrap()
-                    );
-                    installer.product_code = Some(product_code.clone());
-                    installer.apps_and_features_entries = AppsAndFeaturesEntry::builder()
-                        .maybe_display_name(template.display_name())
-                        .maybe_display_version(template.display_version().cloned())
-                        .maybe_publisher(template.publisher())
-                        .maybe_product_code(Some(product_code))
-                        .build()
-                        .into();
+                        template.display_name.as_deref().unwrap_or_default(),
+                        template
+                            .display_version
+                            .as_ref()
+                            .map(DisplayVersion::as_str)
+                            .unwrap_or_default()
+                    )
+                    .parse()
+                    .ok();
+                    installer.product_code.clone_from(&product_code);
+                    installer.apps_and_features_entries = [AppsAndFeaturesEntry {
+                        display_name: template.display_name.clone(),
+                        display_version: template.display_version.clone(),
+                        publisher: template.publisher.clone(),
+                        product_code,
+                        ..AppsAndFeaturesEntry::default()
+                    }]
+                    .into();
                 }
 
                 installer
@@ -231,4 +233,16 @@ const fn expected_return_codes() -> [ExpectedReturnCode; 20] {
             RebootRequiredToFinish,
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use winget_types::installer::ReturnCodes;
+
+    use super::expected_return_codes;
+
+    #[test]
+    fn expected_return_codes_are_unique() {
+        assert!(ReturnCodes::try_new([], expected_return_codes()).is_ok());
+    }
 }

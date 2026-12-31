@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeSet,
     mem,
     num::{NonZeroU32, NonZeroUsize},
     path::PathBuf,
@@ -12,20 +11,14 @@ use indicatif::ProgressBar;
 use inquire::CustomType;
 use secrecy::SecretString;
 use winget_types::{
-    LanguageTag, PackageIdentifier, PackageVersion, VersionManifest,
-    installer::{
-        Command, FileExtension, InstallModes, InstallerManifest, InstallerSuccessCode,
-        InstallerType, Protocol, Switches, UpgradeBehavior,
-        switches::{CustomSwitch, SilentSwitch, SilentWithProgressSwitch},
-    },
+    BoundedSet, LanguageTag, PackageIdentifier, PackageVersion, VersionManifest,
+    enumset::EnumSet,
+    installer::{InstallerManifest, InstallerType, ReturnCodes, Switches, switches::CustomSwitch},
     locale::{
         Author, Copyright, DefaultLocaleManifest, Description, License, Moniker, PackageName,
-        Publisher, ShortDescription, Tag,
+        Publisher, ShortDescription,
     },
-    url::{
-        CopyrightUrl, DecodedUrl, LicenseUrl, PackageUrl, PublisherSupportUrl, PublisherUrl,
-        ReleaseNotesUrl,
-    },
+    url::HttpUrl,
 };
 
 use crate::{
@@ -42,7 +35,10 @@ use crate::{
         check_prompt, handle_inquire_error,
         list::list_prompt,
         radio_prompt,
-        text::{confirm_prompt, optional_prompt, required_prompt},
+        text::{
+            TextField, confirm_prompt, optional_field_prompt, optional_prompt,
+            required_field_prompt, required_prompt,
+        },
     },
     terminal::success,
     token::TokenManager,
@@ -68,16 +64,16 @@ pub struct NewVersion {
     publisher: Option<Publisher>,
 
     #[arg(long, value_hint = clap::ValueHint::Url)]
-    publisher_url: Option<PublisherUrl>,
+    publisher_url: Option<HttpUrl>,
 
     #[arg(long, value_hint = clap::ValueHint::Url)]
-    publisher_support_url: Option<PublisherSupportUrl>,
+    publisher_support_url: Option<HttpUrl>,
 
     #[arg(long)]
     package_name: Option<PackageName>,
 
     #[arg(long, value_hint = clap::ValueHint::Url)]
-    package_url: Option<PackageUrl>,
+    package_url: Option<HttpUrl>,
 
     #[arg(long)]
     moniker: Option<Moniker>,
@@ -89,13 +85,13 @@ pub struct NewVersion {
     license: Option<License>,
 
     #[arg(long, value_hint = clap::ValueHint::Url)]
-    license_url: Option<LicenseUrl>,
+    license_url: Option<HttpUrl>,
 
     #[arg(long)]
     copyright: Option<Copyright>,
 
     #[arg(long, value_hint = clap::ValueHint::Url)]
-    copyright_url: Option<CopyrightUrl>,
+    copyright_url: Option<HttpUrl>,
 
     #[arg(long)]
     short_description: Option<ShortDescription>,
@@ -104,7 +100,7 @@ pub struct NewVersion {
     description: Option<Description>,
 
     #[arg(long, value_hint = clap::ValueHint::Url)]
-    release_notes_url: Option<ReleaseNotesUrl>,
+    release_notes_url: Option<HttpUrl>,
 
     #[arg(
         long,
@@ -131,7 +127,7 @@ pub struct NewVersion {
         value_hint = clap::ValueHint::Url,
         help = fl!("arg-created-with-url"),
     )]
-    created_with_url: Option<DecodedUrl>,
+    created_with_url: Option<HttpUrl>,
 
     #[arg(
         short,
@@ -222,13 +218,11 @@ impl NewVersion {
 
         let downloader = Downloader::new_with_concurrent(self.concurrent_downloads)?;
         let mut files = downloader.download(urls.iter().cloned()).await?;
-        let mut download_results = files.analyze(|_, _| BTreeSet::new()).await?;
+        let mut download_results = files.analyze(|_, _| BoundedSet::new()).await?;
 
         let mut installers = Vec::new();
         for analyzer in &mut download_results.values_mut() {
-            let mut silent = None;
-            let mut silent_with_progress = None;
-            let mut custom = None;
+            let mut switches = Switches::default();
             if analyzer
                 .installers
                 .iter()
@@ -242,9 +236,17 @@ impl NewVersion {
                         installer.r#type = Some(InstallerType::Portable);
                     }
                 }
-                silent = Some(required_prompt::<SilentSwitch, &str>(None, None)?);
-                silent_with_progress = Some(required_prompt::<SilentWithProgressSwitch, &str>(
-                    None, None,
+                switches.silent = Some(required_field_prompt(
+                    &TextField::new(fl!("field-silent-switch"))
+                        .with_help_message(fl!("field-silent-switch", "help")),
+                    None,
+                    None::<&str>,
+                )?);
+                switches.silent_with_progress = Some(required_field_prompt(
+                    &TextField::new(fl!("field-silent-with-progress-switch"))
+                        .with_help_message(fl!("field-silent-with-progress-switch", "help")),
+                    None,
+                    None::<&str>,
                 )?);
             }
             if analyzer
@@ -252,7 +254,7 @@ impl NewVersion {
                 .iter()
                 .any(|installer| installer.r#type == Some(InstallerType::Portable))
             {
-                custom = optional_prompt::<CustomSwitch, &str>(None, None)?;
+                switches.custom = optional_prompt::<CustomSwitch, &str>(None, None)?;
             }
             if let Some(zip) = &mut analyzer.zip {
                 zip.prompt()?;
@@ -265,11 +267,6 @@ impl NewVersion {
                         .clone_from(&zip_installer.nested_installer_files);
                 }
             }
-            let switches = Switches::builder()
-                .maybe_silent(silent)
-                .maybe_silent_with_progress(silent_with_progress)
-                .maybe_custom(custom)
-                .build();
             let mut analyzer_installers = mem::take(&mut analyzer.installers);
             for installer in &mut analyzer_installers {
                 if !switches.is_empty() {
@@ -281,30 +278,31 @@ impl NewVersion {
 
         let default_locale = required_prompt(self.package_locale, Some("en-US"))?;
         let mut installer_manifest = InstallerManifest {
-            package_identifier: identifier.clone(),
-            package_version: version.clone(),
             install_modes: if installers
                 .iter()
                 .any(|installer| installer.r#type == Some(InstallerType::Inno))
             {
-                InstallModes::all()
+                EnumSet::all()
             } else {
-                check_prompt::<InstallModes>()?
+                check_prompt()?
             },
-            success_codes: list_prompt::<InstallerSuccessCode>()?,
-            upgrade_behavior: Some(radio_prompt::<UpgradeBehavior>()?),
-            commands: list_prompt::<Command>()?,
-            protocols: list_prompt::<Protocol>()?,
+            return_codes: ReturnCodes::try_new(
+                list_prompt::<_, { ReturnCodes::MAX_SUCCESS_CODES }>()?,
+                [],
+            )?,
+            upgrade_behavior: Some(radio_prompt()?),
+            commands: list_prompt()?,
+            protocols: list_prompt()?,
             file_extensions: if installers
                 .iter()
                 .all(|installer| installer.file_extensions.is_empty())
             {
-                list_prompt::<FileExtension>()?
+                list_prompt()?
             } else {
-                BTreeSet::new()
+                BoundedSet::new()
             },
-            installers,
-            ..InstallerManifest::default()
+            installers: installers.try_into()?,
+            ..InstallerManifest::new(identifier.clone(), version.clone())
         };
 
         let mut github_values = match github_values.await? {
@@ -312,70 +310,83 @@ impl NewVersion {
             None => None,
         };
 
+        let publisher = required_prompt(
+            self.publisher,
+            download_results
+                .values()
+                .find(|analyzer| analyzer.publisher.is_some())
+                .and_then(|analyzer| analyzer.publisher.as_ref())
+                .or_else(|| {
+                    github_values
+                        .as_ref()
+                        .and_then(|values| values.publisher.as_ref())
+                }),
+        )?;
+        let publisher_url = optional_field_prompt(
+            &TextField::new(fl!("field-publisher-url")),
+            self.publisher_url,
+            github_values.as_ref().map(|values| &values.publisher_url),
+        )?;
+        let publisher_support_url = optional_field_prompt(
+            &TextField::new(fl!("field-publisher-support-url")),
+            self.publisher_support_url,
+            github_values
+                .as_ref()
+                .and_then(|values| values.issues_url.as_ref()),
+        )?;
+        let author = optional_prompt(self.author, None::<&str>)?;
+        let package_name = required_prompt(
+            self.package_name,
+            download_results
+                .values()
+                .find(|analyzer| analyzer.package_name.is_some())
+                .and_then(|analyzer| analyzer.package_name.as_ref()),
+        )?;
+        let package_url = optional_field_prompt(
+            &TextField::new(fl!("field-package-url")),
+            self.package_url,
+            github_values.as_ref().map(|values| &values.package_url),
+        )?;
+        let license = required_prompt(
+            self.license,
+            github_values
+                .as_ref()
+                .and_then(|values| values.license.as_ref()),
+        )?;
+        let license_url = optional_field_prompt(
+            &TextField::new(fl!("field-license-url")),
+            self.license_url,
+            github_values
+                .as_ref()
+                .and_then(|values| values.license_url.as_ref()),
+        )?;
+        let copyright = optional_prompt(
+            self.copyright,
+            download_results
+                .values()
+                .find(|analyzer| analyzer.copyright.is_some())
+                .and_then(|analyzer| analyzer.copyright.as_ref()),
+        )?;
+        let copyright_url = optional_field_prompt(
+            &TextField::new(fl!("field-copyright-url")),
+            self.copyright_url,
+            None::<&str>,
+        )?;
+        let short_description = required_prompt(
+            self.short_description,
+            github_values
+                .as_ref()
+                .and_then(|values| values.description.as_ref()),
+        )?;
+
         let default_locale_manifest = DefaultLocaleManifest {
-            package_identifier: identifier.clone(),
-            package_version: version.clone(),
-            package_locale: default_locale.clone(),
-            publisher: required_prompt(
-                self.publisher,
-                download_results
-                    .values()
-                    .find(|analyzer| analyzer.publisher.is_some())
-                    .and_then(|analyzer| analyzer.publisher.as_ref())
-                    .or_else(|| {
-                        github_values
-                            .as_ref()
-                            .and_then(|values| values.publisher.as_ref())
-                    }),
-            )?,
-            publisher_url: optional_prompt(
-                self.publisher_url,
-                github_values.as_ref().map(|values| &values.publisher_url),
-            )?,
-            publisher_support_url: optional_prompt(
-                self.publisher_support_url,
-                github_values
-                    .as_ref()
-                    .and_then(|values| values.issues_url.as_ref()),
-            )?,
-            author: optional_prompt(self.author, None::<&str>)?,
-            package_name: required_prompt(
-                self.package_name,
-                download_results
-                    .values()
-                    .find(|analyzer| analyzer.package_name.is_some())
-                    .and_then(|analyzer| analyzer.package_name.as_ref()),
-            )?,
-            package_url: optional_prompt(
-                self.package_url,
-                github_values.as_ref().map(|values| &values.package_url),
-            )?,
-            license: required_prompt(
-                self.license,
-                github_values
-                    .as_ref()
-                    .and_then(|values| values.license.as_ref()),
-            )?,
-            license_url: optional_prompt(
-                self.license_url,
-                github_values
-                    .as_ref()
-                    .and_then(|values| values.license_url.as_ref()),
-            )?,
-            copyright: optional_prompt(
-                self.copyright,
-                download_results
-                    .values()
-                    .find(|analyzer| analyzer.copyright.is_some())
-                    .and_then(|analyzer| analyzer.copyright.as_ref()),
-            )?,
-            copyright_url: optional_prompt(self.copyright_url, None::<&str>)?,
-            short_description: required_prompt(
-                self.short_description,
-                github_values
-                    .as_ref()
-                    .and_then(|values| values.description.as_ref()),
-            )?,
+            publisher_url,
+            publisher_support_url,
+            author,
+            package_url,
+            license_url,
+            copyright,
+            copyright_url,
             description: optional_prompt(self.description, None::<&str>)?,
             moniker: optional_prompt(self.moniker, None::<&str>)?,
             tags: match github_values
@@ -383,18 +394,27 @@ impl NewVersion {
                 .map(|values| mem::take(&mut values.topics))
             {
                 Some(topics) => topics,
-                None => list_prompt::<Tag>()?,
+                None => list_prompt()?,
             },
             release_notes: github_values
                 .as_mut()
                 .and_then(|values| values.release_notes.take()),
-            release_notes_url: optional_prompt(
+            release_notes_url: optional_field_prompt(
+                &TextField::new(fl!("field-release-notes-url")),
                 self.release_notes_url,
                 github_values
                     .as_ref()
                     .and_then(|values| values.release_notes_url.as_ref()),
             )?,
-            ..DefaultLocaleManifest::default()
+            ..DefaultLocaleManifest::new(
+                identifier.clone(),
+                version.clone(),
+                default_locale.clone(),
+                publisher,
+                package_name,
+                license,
+                short_description,
+            )
         };
 
         installer_manifest

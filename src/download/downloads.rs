@@ -1,18 +1,17 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     io::{Read, Seek},
     mem,
     num::NonZeroUsize,
     thread,
 };
 
-use camino::Utf8PathBuf;
 use color_eyre::Result;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tracing::debug;
 use winget_types::{
-    installer::{Architecture, NestedInstallerFiles},
-    url::DecodedUrl,
+    installer::{Architecture, NestedInstallerFilePath, NestedInstallerFiles},
+    url::HttpUrl,
 };
 
 use super::DownloadedFile;
@@ -34,16 +33,16 @@ impl Downloads {
     pub async fn analyze<F>(
         &mut self,
         previous_nested_files: F,
-    ) -> Result<HashMap<DecodedUrl, Analyzer<'_, impl Read + Seek>>>
+    ) -> Result<HashMap<HttpUrl, Analyzer<'_, impl Read + Seek>>>
     where
-        F: Fn(Option<Architecture>, &[Utf8PathBuf]) -> BTreeSet<NestedInstallerFiles>,
+        F: Fn(Option<Architecture>, &[NestedInstallerFilePath]) -> NestedInstallerFiles,
     {
         let previous_nested_files = &previous_nested_files;
         stream::iter(self.0.iter_mut().map(
             |DownloadedFile {
                  file,
                  download,
-                 sha_256,
+                 sha256,
                  last_modified,
                  ..
              }| async move {
@@ -70,11 +69,11 @@ impl Downloads {
                     }
                     debug!("{download}: {architecture:?}");
                     installer.url = download.url().inner().clone();
-                    installer.sha_256 = sha_256.clone();
+                    installer.sha256 = *sha256;
                     installer.release_date = *last_modified;
                 }
                 file_analyzer.file_name = mem::take(&mut download.file_name);
-                Ok((mem::take(download.url_mut().inner_mut()), file_analyzer))
+                Ok((download.url().inner().clone(), file_analyzer))
             },
         ))
         .buffer_unordered(thread::available_parallelism().map_or(1, NonZeroUsize::get))

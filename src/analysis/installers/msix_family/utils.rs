@@ -3,9 +3,8 @@ use std::{
     io::{Read, Seek},
 };
 
-use camino::Utf8PathBuf;
 use color_eyre::eyre::Result;
-use winget_types::{Sha256String, package_family_name::PublisherId};
+use winget_types::{PathBuf, Sha256String, package_family_name::PublisherId};
 use zip::ZipArchive;
 
 use crate::analysis::installers::utils::RELATIVE_PROGRAM_FILES_64;
@@ -26,18 +25,17 @@ pub fn hash_signature<R: Read + Seek>(zip: &mut ZipArchive<R>) -> io::Result<Sha
 
 pub fn get_install_location(
     name: &str,
-    publisher: &str,
+    publisher_id: &PublisherId,
     version: &str,
     architecture: &str,
     resource_id: &str,
-) -> Utf8PathBuf {
+) -> PathBuf {
     const WINDOWS_APPS: &str = "WindowsApps";
 
-    let mut path = Utf8PathBuf::from(RELATIVE_PROGRAM_FILES_64);
+    let mut path = PathBuf::from(RELATIVE_PROGRAM_FILES_64);
     path.push(WINDOWS_APPS);
     path.push(format!(
-        "{name}_{version}_{architecture}_{resource_id}_{}",
-        PublisherId::new(publisher)
+        "{name}_{version}_{architecture}_{resource_id}_{publisher_id}"
     ));
     path
 }

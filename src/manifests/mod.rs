@@ -13,7 +13,7 @@ use winget_types::{
     Manifest, PackageIdentifier, PackageVersion, VersionManifest,
     installer::InstallerManifest,
     locale::{DefaultLocaleManifest, LocaleManifest},
-    url::ReleaseNotesUrl,
+    url::HttpUrl,
 };
 
 use crate::{
@@ -71,7 +71,7 @@ impl Manifests {
             Change::new(
                 format!(
                     "{package_path}/{identifier}.locale.{}.yaml",
-                    self.version.default_locale()
+                    self.version.default_locale
                 ),
                 &self.default_locale,
                 created_with,
@@ -102,7 +102,7 @@ impl Manifests {
         &mut self,
         version: &PackageVersion,
         github_values: &mut Option<GitHubValues>,
-        release_notes_url: Option<&ReleaseNotesUrl>,
+        release_notes_url: Option<&HttpUrl>,
     ) {
         self.default_locale
             .update(version, github_values, release_notes_url);

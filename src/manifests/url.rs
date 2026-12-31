@@ -1,15 +1,13 @@
-use std::{
-    fmt,
-    ops::{Deref, DerefMut},
-    str::FromStr,
-};
+use std::{fmt, ops::Deref, str::FromStr};
 
-use url::ParseError;
-use winget_types::{installer::Architecture, url::DecodedUrl};
+use winget_types::{
+    installer::Architecture,
+    url::{HttpUrl, HttpUrlError},
+};
 
 #[derive(Clone, Debug, Eq, PartialEq, PartialOrd, Ord, Hash)]
 pub struct Url {
-    inner: DecodedUrl,
+    inner: HttpUrl,
     override_architecture: Option<Architecture>,
 }
 
@@ -20,34 +18,27 @@ impl Url {
     }
 
     #[inline]
-    pub const fn inner(&self) -> &DecodedUrl {
+    pub const fn inner(&self) -> &HttpUrl {
         &self.inner
     }
 
     #[inline]
-    pub const fn inner_mut(&mut self) -> &mut DecodedUrl {
+    pub const fn inner_mut(&mut self) -> &mut HttpUrl {
         &mut self.inner
     }
 
     #[inline]
-    pub fn into_inner(self) -> DecodedUrl {
+    pub fn into_inner(self) -> HttpUrl {
         self.inner
     }
 }
 
 impl Deref for Url {
-    type Target = DecodedUrl;
+    type Target = HttpUrl;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
         &self.inner
-    }
-}
-
-impl DerefMut for Url {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
     }
 }
 
@@ -59,7 +50,7 @@ impl fmt::Display for Url {
 }
 
 impl FromStr for Url {
-    type Err = ParseError;
+    type Err = HttpUrlError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let (url, architecture) = s.rsplit_once('|').unwrap_or((s, ""));
@@ -71,8 +62,8 @@ impl FromStr for Url {
     }
 }
 
-impl From<DecodedUrl> for Url {
-    fn from(url: DecodedUrl) -> Self {
+impl From<HttpUrl> for Url {
+    fn from(url: HttpUrl) -> Self {
         Self {
             inner: url,
             override_architecture: None,
@@ -80,11 +71,10 @@ impl From<DecodedUrl> for Url {
     }
 }
 
-impl From<url::Url> for Url {
-    fn from(url: url::Url) -> Self {
-        Self {
-            inner: DecodedUrl::from_str(url.as_str()).unwrap(),
-            override_architecture: None,
-        }
+impl TryFrom<url::Url> for Url {
+    type Error = HttpUrlError;
+
+    fn try_from(url: url::Url) -> Result<Self, Self::Error> {
+        HttpUrl::try_from(url).map(Self::from)
     }
 }

@@ -1,6 +1,5 @@
 mod ascii_ext;
 pub mod name;
-pub mod path;
 
 use std::{mem, sync::LazyLock};
 
@@ -13,7 +12,7 @@ use winget_types::{
     Manifest, PackageVersion,
     installer::Architecture,
     locale::{DefaultLocaleManifest, LocaleManifest, ReleaseNotes},
-    url::ReleaseNotesUrl,
+    url::HttpUrl,
 };
 
 use super::{
@@ -177,7 +176,7 @@ pub trait LocaleExt {
         &mut self,
         package_version: &PackageVersion,
         github_values: &mut Option<GitHubValues>,
-        release_notes_url: Option<&ReleaseNotesUrl>,
+        release_notes_url: Option<&HttpUrl>,
     );
 }
 
@@ -186,13 +185,12 @@ impl LocaleExt for LocaleManifest {
         &mut self,
         package_version: &PackageVersion,
         github_values: &mut Option<GitHubValues>,
-        release_notes_url: Option<&ReleaseNotesUrl>,
+        release_notes_url: Option<&HttpUrl>,
     ) {
         self.package_version.clone_from(package_version);
         self.release_notes_url = release_notes_url
             .or_else(|| github_values.as_ref()?.release_notes_url())
             .cloned();
-        self.manifest_type = Self::TYPE;
         self.update_manifest_version();
     }
 }
@@ -202,13 +200,13 @@ impl LocaleExt for DefaultLocaleManifest {
         &mut self,
         package_version: &PackageVersion,
         github_values: &mut Option<GitHubValues>,
-        release_notes_url: Option<&ReleaseNotesUrl>,
+        release_notes_url: Option<&HttpUrl>,
     ) {
         self.package_version.clone_from(package_version);
         if self.publisher_url.is_none() {
             self.publisher_url = github_values
-                .as_mut()
-                .map(|values| mem::take(&mut values.publisher_url));
+                .as_ref()
+                .map(|values| values.publisher_url.clone());
         }
         if self.publisher_support_url.is_none() {
             self.publisher_support_url = github_values
@@ -237,7 +235,6 @@ impl LocaleExt for DefaultLocaleManifest {
         self.release_notes = github_values
             .as_mut()
             .and_then(|values| values.release_notes.take());
-        self.manifest_type = Self::TYPE;
         self.update_manifest_version();
     }
 }

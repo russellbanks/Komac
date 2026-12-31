@@ -57,9 +57,9 @@ impl Analyze {
         let mut installers = Analyzer::new(&mut file, file_name)?.installers;
         if self.hash {
             file.seek(SeekFrom::Start(0))?;
-            let sha_256 = Sha256String::from_digest(&sha256_digest(file)?);
+            let sha256 = Sha256String::from_digest(&sha256_digest(file)?);
             for installer in &mut installers {
-                installer.sha_256 = sha_256.clone();
+                installer.sha256 = sha256;
             }
         }
         let yaml = match installers.as_slice() {

@@ -6,11 +6,10 @@ use std::{
     str::SplitAsciiWhitespace,
 };
 
-use camino::Utf8PathBuf;
 use msi::{LanguageId, Package, Select};
 use property_table::PropertyTable;
 use winget_types::{
-    LanguageTag,
+    LanguageTag, PathBuf,
     icu_locale::langid,
     installer::{
         AppsAndFeaturesEntries, AppsAndFeaturesEntry, Architecture, InstallationMetadata,
@@ -19,8 +18,10 @@ use winget_types::{
 };
 
 use crate::{
-    analysis::{installers::msi::directory_table::DirectoryTable, r#trait::Installers},
-    traits::{AsciiExt, path::NormalizePath},
+    analysis::{
+        Installers, installers::msi::directory_table::DirectoryTable, placeholder_installer,
+    },
+    traits::AsciiExt,
 };
 
 const PROPERTY: &str = "Property";
@@ -77,7 +78,7 @@ impl Msi {
     }
 
     #[inline]
-    fn build_directory(&self, current_dir: &str, target_dir: &str) -> Option<Utf8PathBuf> {
+    fn build_directory(&self, current_dir: &str, target_dir: &str) -> Option<PathBuf> {
         self.directory_table
             .build_directory(current_dir, target_dir)
     }
@@ -103,7 +104,7 @@ impl Msi {
         }
     }
 
-    pub fn find_install_directory(&self) -> Option<Utf8PathBuf> {
+    pub fn find_install_directory(&self) -> Option<PathBuf> {
         self.build_directory(INSTALL_DIR, TARGET_DIR)
             .or_else(|| {
                 // Check the value of the `WIXUI_INSTALLDIR` property
@@ -133,7 +134,7 @@ impl Msi {
                 // Get the first directory with zero or multiple subdirectories
                 const SKIP_DIRECTORIES: [&str; 2] = ["DesktopFolder", "ProgramMenuFolder"];
 
-                let mut path = Utf8PathBuf::new();
+                let mut path = PathBuf::new();
                 let mut current_dir = TARGET_DIR;
                 loop {
                     let sub_directories = self
@@ -235,7 +236,10 @@ impl Msi {
             .and_then(|install_dir| {
                 format!(r#"{install_dir}="<INSTALLPATH>""#)
                     .parse()
-                    .map(|switch| Switches::builder().install_location(switch).build())
+                    .map(|switch| Switches {
+                        install_location: Some(switch),
+                        ..Switches::default()
+                    })
                     .ok()
             })
             .unwrap_or_default()
@@ -261,7 +265,7 @@ impl Msi {
 
 impl Installers for Msi {
     fn installers(&self) -> Vec<Installer> {
-        let product_code = self.product_code();
+        let product_code = self.product_code().and_then(|code| code.parse().ok());
         let product_name = self.product_name();
         let manufacturer = self.manufacturer();
         let product_version = self.product_version();
@@ -269,7 +273,6 @@ impl Installers for Msi {
 
         let installer = Installer {
             locale: self.product_language(),
-            architecture: self.architecture,
             r#type: Some(if self.is_wix() {
                 InstallerType::Wix
             } else {
@@ -277,27 +280,29 @@ impl Installers for Msi {
             }),
             scope: self.find_scope(),
             switches: self.install_location_switches(),
-            product_code: product_code.map(str::to_owned),
+            product_code: product_code.clone(),
             apps_and_features_entries: if product_name.is_some()
                 || manufacturer.is_some()
                 || product_version.is_some()
                 || upgrade_code.is_some()
             {
-                AppsAndFeaturesEntry::builder()
-                    .maybe_display_name(product_name)
-                    .maybe_publisher(manufacturer)
-                    .maybe_display_version(product_version)
-                    .maybe_product_code(product_code)
-                    .maybe_upgrade_code(upgrade_code)
-                    .build()
-                    .into()
+                [AppsAndFeaturesEntry {
+                    display_name: product_name.and_then(|name| name.parse().ok()),
+                    publisher: manufacturer.and_then(|publisher| publisher.parse().ok()),
+                    display_version: product_version.and_then(|version| version.parse().ok()),
+                    product_code,
+                    upgrade_code: upgrade_code.and_then(|code| code.parse().ok()),
+                    installer_type: None,
+                }]
+                .into()
             } else {
                 AppsAndFeaturesEntries::new()
             },
             installation_metadata: InstallationMetadata::new_install_location(
-                self.find_install_directory(),
+                self.find_install_directory()
+                    .and_then(|directory| directory.try_into().ok()),
             ),
-            ..Installer::default()
+            ..placeholder_installer(self.architecture)
         };
 
         vec![installer]

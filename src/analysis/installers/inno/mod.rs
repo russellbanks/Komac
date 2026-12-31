@@ -4,13 +4,13 @@ use inno::{
 };
 use msi::LanguageId as CodePageLanguage;
 use winget_types::{
-    LanguageTag, Sha256String,
+    LanguageTag,
+    enumset::EnumSet,
     installer::{
         AppsAndFeaturesEntries, AppsAndFeaturesEntry, Architecture as WingetArchitecture,
         ElevationRequirement, InstallationMetadata, Installer, InstallerType, Scope, Switches,
-        UnsupportedOSArchitecture, switches::CustomSwitch,
+        UnsupportedOsArchitecture, switches::CustomSwitch,
     },
-    url::DecodedUrl,
 };
 
 use super::utils::{
@@ -18,7 +18,7 @@ use super::utils::{
     RELATIVE_PROGRAM_DATA, RELATIVE_PROGRAM_FILES_32, RELATIVE_PROGRAM_FILES_64,
     RELATIVE_SYSTEM_DRIVE, RELATIVE_SYSTEM_ROOT, RELATIVE_WINDOWS_DIR,
 };
-use crate::analysis::Installers;
+use crate::analysis::{Installers, placeholder_installer};
 
 const CODE: &str = "{code:";
 
@@ -36,7 +36,8 @@ impl Installers for InnoInner {
         let product_code = self
             .header()
             .product_code()
-            .filter(|code| !code.starts_with(CODE));
+            .filter(|code| !code.starts_with(CODE))
+            .and_then(|code| code.parse().ok());
 
         let display_name = self
             .header()
@@ -61,25 +62,23 @@ impl Installers for InnoInner {
                     .parse::<LanguageTag>()
                     .ok()
             }),
-            architecture: WingetArchitecture::from_inno(self.header().architectures_allowed()),
             r#type: Some(InstallerType::Inno),
             scope: Some(scope),
-            url: DecodedUrl::default(),
-            sha_256: Sha256String::default(),
-            unsupported_os_architectures: UnsupportedOSArchitecture::from_inno(
+            unsupported_os_architectures: EnumSet::from_inno(
                 self.header().architectures_disallowed(),
             ),
             apps_and_features_entries: if [display_name, publisher, display_version]
                 .iter()
                 .any(Option::is_some)
             {
-                AppsAndFeaturesEntry::builder()
-                    .maybe_display_name(display_name)
-                    .maybe_publisher(publisher)
-                    .maybe_display_version(display_version)
-                    .maybe_product_code(product_code.clone())
-                    .build()
-                    .into()
+                [AppsAndFeaturesEntry {
+                    display_name: display_name.and_then(|name| name.parse().ok()),
+                    publisher: publisher.and_then(|publisher| publisher.parse().ok()),
+                    display_version: display_version.and_then(|version| version.parse().ok()),
+                    product_code: product_code.clone(),
+                    ..AppsAndFeaturesEntry::default()
+                }]
+                .into()
             } else {
                 AppsAndFeaturesEntries::new()
             },
@@ -89,9 +88,11 @@ impl Installers for InnoInner {
                 .privileges_required()
                 .to_elevation_requirement(self.header().privileges_required_overrides_allowed()),
             installation_metadata: InstallationMetadata::new_install_location(
-                install_dir.map(winget_types::PathBuf::from),
+                install_dir.and_then(|dir| dir.parse().ok()),
             ),
-            ..Installer::default()
+            ..placeholder_installer(WingetArchitecture::from_inno(
+                self.header().architectures_allowed(),
+            ))
         };
 
         if self
@@ -106,25 +107,31 @@ impl Installers for InnoInner {
                 .privileges_required_overrides_allowed()
                 .contains(PrivilegesRequiredOverrides::COMMAND_LINE);
 
-            let override_scope = match scope {
-                Scope::Machine => Scope::User,
-                Scope::User => Scope::Machine,
+            let (override_scope, override_switch, default_switch) = if scope.is_machine() {
+                (
+                    Scope::User,
+                    CustomSwitch::current_user(),
+                    CustomSwitch::all_users(),
+                )
+            } else {
+                (
+                    Scope::Machine,
+                    CustomSwitch::all_users(),
+                    CustomSwitch::current_user(),
+                )
             };
 
-            let (override_switch, default_switch) = match override_scope {
-                Scope::Machine => (CustomSwitch::all_users(), CustomSwitch::current_user()),
-                Scope::User => (CustomSwitch::current_user(), CustomSwitch::all_users()),
+            installer.switches = Switches {
+                custom: has_scope_switch.then_some(default_switch),
+                ..Switches::default()
             };
-
-            installer.switches = Switches::builder()
-                .maybe_custom(has_scope_switch.then_some(default_switch))
-                .build();
 
             let override_installer = Installer {
                 scope: Some(override_scope),
-                switches: Switches::builder()
-                    .maybe_custom(has_scope_switch.then_some(override_switch))
-                    .build(),
+                switches: Switches {
+                    custom: has_scope_switch.then_some(override_switch),
+                    ..Switches::default()
+                },
                 installation_metadata: InstallationMetadata::new_install_location(
                     self.header()
                         .default_dir_name()
@@ -132,7 +139,7 @@ impl Installers for InnoInner {
                             to_relative_install_dir(install_dir.to_owned(), override_scope)
                         })
                         .filter(|dir| !dir.contains(['{', '}']))
-                        .map(winget_types::PathBuf::from),
+                        .and_then(|dir| dir.parse().ok()),
                 ),
                 ..installer.clone()
             };
@@ -189,22 +196,22 @@ impl FromInnoArch for WingetArchitecture {
     }
 }
 
-impl FromInnoArch for UnsupportedOSArchitecture {
+impl FromInnoArch for EnumSet<UnsupportedOsArchitecture> {
     fn from_inno(value: InnoArchitecture) -> Self {
-        value.iter().fold(
-            Self::empty(),
-            |unsupported_arch, architecture| match architecture {
+        value
+            .iter()
+            .filter_map(|architecture| match architecture {
                 InnoArchitecture::X64_OS
                 | InnoArchitecture::WIN64
-                | InnoArchitecture::X64_COMPATIBLE => unsupported_arch | Self::X64,
-                InnoArchitecture::ARM64 => unsupported_arch | Self::ARM64,
-                InnoArchitecture::ARM32_COMPATIBLE => unsupported_arch | Self::ARM,
+                | InnoArchitecture::X64_COMPATIBLE => Some(UnsupportedOsArchitecture::X64),
+                InnoArchitecture::ARM64 => Some(UnsupportedOsArchitecture::Arm64),
+                InnoArchitecture::ARM32_COMPATIBLE => Some(UnsupportedOsArchitecture::Arm),
                 InnoArchitecture::X86_OS | InnoArchitecture::X86_COMPATIBLE => {
-                    unsupported_arch | Self::X86
+                    Some(UnsupportedOsArchitecture::X86)
                 }
-                _ => unsupported_arch,
-            },
-        )
+                _ => None,
+            })
+            .collect()
     }
 }
 

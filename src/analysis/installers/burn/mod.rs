@@ -8,7 +8,6 @@ use std::{
 };
 
 use cab::Cabinet;
-use camino::Utf8PathBuf;
 use manifest::{
     BurnManifest, Package, VariableType, install_condition::Value, package::msi::Provides,
 };
@@ -33,6 +32,7 @@ use crate::{
                 resource::{ImageResourceDataEntry, ResourceDirectory, SectionReader},
             },
         },
+        placeholder_installer,
     },
     read::ReadBytesExt,
     traits::FromMachine,
@@ -151,27 +151,37 @@ impl Installers for Burn {
 
         let manifest = self.manifest.as_ref().unwrap_or_else(|| unreachable!());
 
-        let mut apps_and_features_entries = AppsAndFeaturesEntries::from(
-            AppsAndFeaturesEntry::builder()
-                .display_name(manifest.registration.arp.display_name())
-                .maybe_publisher(manifest.registration.arp.publisher())
-                .display_version(manifest.registration.arp.display_version().clone())
-                .product_code(
-                    manifest
-                        .registration
-                        .code()
-                        .encode_upper(&mut Uuid::encode_buffer())
-                        .to_string(),
-                )
-                .maybe_upgrade_code(manifest.related_bundles.first().map(|bundle| {
-                    bundle
-                        .code()
-                        .encode_upper(&mut Uuid::encode_buffer())
-                        .to_string()
-                }))
-                .installer_type(InstallerType::Burn)
-                .build(),
-        );
+        let publisher = manifest
+            .registration
+            .arp
+            .publisher()
+            .and_then(|publisher| publisher.parse().ok());
+
+        let mut apps_and_features_entries = AppsAndFeaturesEntries::from([AppsAndFeaturesEntry {
+            display_name: manifest.registration.arp.display_name().parse().ok(),
+            publisher: publisher.clone(),
+            display_version: manifest
+                .registration
+                .arp
+                .display_version()
+                .clone()
+                .try_into()
+                .ok(),
+            product_code: manifest
+                .registration
+                .code()
+                .encode_upper(&mut Uuid::encode_buffer())
+                .parse()
+                .ok(),
+            upgrade_code: manifest.related_bundles.first().and_then(|bundle| {
+                bundle
+                    .code()
+                    .encode_upper(&mut Uuid::encode_buffer())
+                    .parse()
+                    .ok()
+            }),
+            installer_type: Some(InstallerType::Burn),
+        }]);
 
         let variables = manifest
             .variables
@@ -205,33 +215,40 @@ impl Installers for Burn {
             })
             .filter(|msi_package| msi_package.evaluate_install_condition(&variables))
         {
-            apps_and_features_entries.push(
-                AppsAndFeaturesEntry::builder()
-                    .maybe_display_name(
-                        msi_package.provides.iter().find_map(Provides::display_name),
-                    )
-                    .maybe_publisher(manifest.registration.arp.publisher())
-                    .product_code(msi_package.product_code())
-                    .maybe_upgrade_code(msi_package.upgrade_code())
-                    .installer_type(
-                        if manifest.payloads.iter().any(|payload| {
-                            payload.id() == msi_package.id()
-                                && payload
-                                    .container
-                                    .as_deref()
-                                    .is_some_and(|container| container.starts_with("Wix"))
-                        }) {
-                            InstallerType::Wix
-                        } else {
-                            InstallerType::Msi
-                        },
-                    )
-                    .build(),
-            );
+            let entry = AppsAndFeaturesEntry {
+                display_name: msi_package
+                    .provides
+                    .iter()
+                    .find_map(Provides::display_name)
+                    .and_then(|name| name.parse().ok()),
+                publisher: publisher.clone(),
+                display_version: None,
+                product_code: msi_package.product_code().parse().ok(),
+                upgrade_code: msi_package
+                    .upgrade_code()
+                    .and_then(|upgrade_code| upgrade_code.parse().ok()),
+                installer_type: Some(
+                    if manifest.payloads.iter().any(|payload| {
+                        payload.id() == msi_package.id()
+                            && payload
+                                .container
+                                .as_deref()
+                                .is_some_and(|container| container.starts_with("Wix"))
+                    }) {
+                        InstallerType::Wix
+                    } else {
+                        InstallerType::Msi
+                    },
+                ),
+            };
+
+            // A manifest can't have any more entries
+            if apps_and_features_entries.push(entry).is_err() {
+                break;
+            }
         }
 
         vec![Installer {
-            architecture: self.architecture,
             r#type: Some(InstallerType::Burn),
             scope: match manifest.registration.scope() {
                 WixBundleScope::Machine => Some(Scope::Machine),
@@ -247,10 +264,10 @@ impl Installers for Burn {
                 })
                 .filter(|value| !value.contains(['[', ']']))
                 .map(|install_folder| {
-                    InstallationMetadata::new_install_location(Utf8PathBuf::from(&install_folder))
+                    InstallationMetadata::new_install_location(install_folder.parse().ok())
                 })
                 .unwrap_or_default(),
-            ..Installer::default()
+            ..placeholder_installer(self.architecture)
         }]
     }
 }

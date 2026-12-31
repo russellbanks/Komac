@@ -23,6 +23,7 @@ use crate::{
     analysis::{
         Installers,
         installers::pe::{PE, resource::SectionReader},
+        placeholder_installer,
     },
     traits::FromMachine,
 };
@@ -141,38 +142,36 @@ impl Installers for Squirrel {
     fn installers(&self) -> Vec<Installer> {
         let nuspec = &self.nuspec;
 
-        let switches = {
-            let builder = Switches::builder()
-                .silent("--silent".parse().unwrap())
-                .silent_with_progress("--silent".parse().unwrap());
-
-            if self.is_velopack {
-                builder
-                    .install_location(r#"--installto "<INSTALLPATH>""#.parse().unwrap())
-                    .log(r#"--log "<LOGPATH>""#.parse().unwrap())
-                    .build()
-            } else {
-                builder.build()
-            }
+        let mut switches = Switches {
+            silent: Some("--silent".parse().unwrap()),
+            silent_with_progress: Some("--silent".parse().unwrap()),
+            ..Switches::default()
         };
 
+        if self.is_velopack {
+            switches.install_location = Some(r#"--installto "<INSTALLPATH>""#.parse().unwrap());
+            switches.log = Some(r#"--log "<LOGPATH>""#.parse().unwrap());
+        }
+
+        let product_code = nuspec.id().parse().ok();
+
         vec![Installer {
-            architecture: self.architecture,
             r#type: Some(InstallerType::Exe),
             scope: Some(Scope::User),
-            product_code: Some(nuspec.id().to_owned()),
-            apps_and_features_entries: AppsAndFeaturesEntry::builder()
-                .display_name(nuspec.title().unwrap_or_else(|| nuspec.id()).to_owned())
-                .publisher(nuspec.authors().to_owned())
-                .display_version(nuspec.version().to_owned())
-                .product_code(nuspec.id().to_owned())
-                .build()
-                .into(),
+            product_code: product_code.clone(),
+            apps_and_features_entries: [AppsAndFeaturesEntry {
+                display_name: nuspec.title().unwrap_or_else(|| nuspec.id()).parse().ok(),
+                publisher: nuspec.authors().parse().ok(),
+                display_version: nuspec.version().parse().ok(),
+                product_code,
+                ..AppsAndFeaturesEntry::default()
+            }]
+            .into(),
             switches,
-            installation_metadata: InstallationMetadata::new_install_location(Utf8PathBuf::from(
-                format!(r"%LocalAppData%\{}", nuspec.id()),
-            )),
-            ..Installer::default()
+            installation_metadata: InstallationMetadata::new_install_location(
+                format!(r"%LocalAppData%\{}", nuspec.id()).parse().ok(),
+            ),
+            ..placeholder_installer(self.architecture)
         }]
     }
 }
