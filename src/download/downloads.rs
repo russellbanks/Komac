@@ -16,7 +16,7 @@ use winget_types::{
 };
 
 use super::DownloadedFile;
-use crate::analysis::Analyzer;
+use crate::{analysis::Analyzer, manifests::Url};
 
 #[derive(Default)]
 pub struct Downloads(Vec<DownloadedFile>);
@@ -51,30 +51,23 @@ impl Downloads {
                  ..
              }| async move {
                 let mut file_analyzer = Analyzer::new(file, &download.file_name)?;
-                let override_architecture = download.url().override_architecture();
-                let url_architecture = if override_architecture.is_none() {
-                    Architecture::from_url(download.url().as_str())
-                } else {
-                    None
-                };
+                let architecture = download_architecture(
+                    download.url(),
+                    file_analyzer.portable_pe_architecture,
+                    previous_portable_architecture,
+                );
                 if let Some(zip) = &mut file_analyzer.zip
                     && file_analyzer
                         .installers
                         .iter()
                         .all(|installer| installer.nested_installer_files.is_empty())
                     && let Some(installers) = zip.analyze_nested_files(&previous_nested_files(
-                        override_architecture.or(url_architecture),
+                        architecture,
                         &zip.possible_installer_files,
                     ))?
                 {
                     file_analyzer.installers = installers;
                 }
-                let architecture = manifest_architecture(
-                    override_architecture,
-                    url_architecture,
-                    file_analyzer.portable_pe_architecture,
-                    previous_portable_architecture,
-                );
                 for installer in &mut file_analyzer.installers {
                     if let Some(architecture) = architecture {
                         installer.architecture = architecture;
@@ -94,18 +87,22 @@ impl Downloads {
     }
 }
 
-fn manifest_architecture(
-    override_architecture: Option<Architecture>,
-    url_architecture: Option<Architecture>,
+fn download_architecture(
+    url: &Url,
     portable_pe_architecture: Option<Architecture>,
     previous_portable_architecture: Option<Architecture>,
 ) -> Option<Architecture> {
-    override_architecture.or_else(|| match (url_architecture, portable_pe_architecture) {
+    if let Some(architecture) = url.override_architecture() {
+        return Some(architecture);
+    }
+
+    let hint = Architecture::from_url(url.as_str());
+    match (hint, portable_pe_architecture) {
         (Some(Architecture::X86), Some(file)) if previous_portable_architecture == Some(file) => {
             Some(file)
         }
-        _ => url_architecture,
-    })
+        _ => hint,
+    }
 }
 
 impl Extend<DownloadedFile> for Downloads {
@@ -119,28 +116,25 @@ mod tests {
     use Architecture::{Arm64, Neutral, X64, X86};
     use rstest::rstest;
 
-    use super::{Architecture, manifest_architecture};
+    use super::{Architecture, download_architecture};
 
     #[rstest]
-    #[case::corroborated_x64(None, Some(X86), Some(X64), Some(X64), Some(X64))]
-    #[case::corroborated_arm64(None, Some(X86), Some(Arm64), Some(Arm64), Some(Arm64))]
-    #[case::explicit_override(Some(X86), None, Some(X64), Some(X64), Some(X86))]
-    #[case::explicit_neutral(Some(Neutral), None, Some(X64), Some(X64), Some(Neutral))]
-    #[case::new_or_ambiguous_update(None, Some(X86), Some(X64), None, Some(X86))]
-    #[case::different_previous_architecture(None, Some(X86), Some(X64), Some(Arm64), Some(X86))]
-    #[case::missing_portable_pe_evidence(None, Some(X86), None, Some(X64), Some(X86))]
-    #[case::non_x86_url_hint(None, Some(Arm64), Some(X64), Some(X64), Some(Arm64))]
-    #[case::no_url_hint(None, None, Some(X64), Some(X64), None)]
+    #[case::corroborated_x64("win32/app.exe", Some(X64), Some(X64), Some(X64))]
+    #[case::corroborated_arm64("win32/app.exe", Some(Arm64), Some(Arm64), Some(Arm64))]
+    #[case::explicit_override("win32/app.exe|x86", Some(X64), Some(X64), Some(X86))]
+    #[case::explicit_neutral("win32/app.exe|neutral", Some(X64), Some(X64), Some(Neutral))]
+    #[case::new_or_ambiguous_update("win32/app.exe", Some(X64), None, Some(X86))]
+    #[case::different_previous_architecture("win32/app.exe", Some(X64), Some(Arm64), Some(X86))]
+    #[case::missing_portable_pe_evidence("win32/app.exe", None, Some(X64), Some(X86))]
+    #[case::non_x86_url_hint("arm64/app.exe", Some(X64), Some(X64), Some(Arm64))]
+    #[case::no_url_hint("app.exe", Some(X64), Some(X64), None)]
     fn selects_architecture_for_manifest(
-        #[case] explicit: Option<Architecture>,
-        #[case] url: Option<Architecture>,
+        #[case] path: &str,
         #[case] file: Option<Architecture>,
         #[case] previous: Option<Architecture>,
         #[case] expected: Option<Architecture>,
     ) {
-        assert_eq!(
-            manifest_architecture(explicit, url, file, previous),
-            expected
-        );
+        let url = format!("https://example.com/{path}").parse().unwrap();
+        assert_eq!(download_architecture(&url, file, previous), expected);
     }
 }

@@ -153,16 +153,19 @@ impl UpdateVersion {
         )?;
 
         let manifests = package.manifests_mut().unwrap();
+        let installer_manifest = &manifests.installer;
+        let previous_architecture =
+            previous_portable_architecture(installer_manifest, self.urls.len());
 
         let download_results = files
             .analyze(
-                previous_portable_architecture(&manifests.installer, self.urls.len()),
+                previous_architecture,
                 |architecture, possible_installer_files| {
-                    previous_zip_installer(&manifests.installer, architecture)
-                        .map(|previous_installer| {
+                    previous_zip_installer(installer_manifest, architecture)
+                        .map(|installer| {
                             previous_nested_files(
-                                previous_installer,
-                                &manifests.installer,
+                                installer,
+                                installer_manifest,
                                 possible_installer_files,
                             )
                         })
@@ -474,15 +477,15 @@ fn previous_portable_architecture(
     manifest: &InstallerManifest,
     incoming_urls: usize,
 ) -> Option<Architecture> {
-    match (incoming_urls, manifest.installers.as_slice()) {
-        (1, [installer])
-            if installer.r#type.or(manifest.r#type) == Some(InstallerType::Portable)
-                && installer.architecture.is_64_bit() =>
-        {
-            Some(installer.architecture)
-        }
-        _ => None,
-    }
+    let [installer] = manifest.installers.as_slice() else {
+        return None;
+    };
+
+    let architecture = installer.architecture;
+    (incoming_urls == 1
+        && installer.r#type.or(manifest.r#type) == Some(InstallerType::Portable)
+        && architecture.is_64_bit())
+    .then_some(architecture)
 }
 
 /// Finds the previous installer of the same architecture whose type matches, or the only one whose

@@ -149,15 +149,13 @@ impl Exe {
     }
 
     pub fn portable_pe_architecture(&self) -> Option<Architecture> {
-        match &self.r#type {
-            ExeType::Generic(installer)
-                if installer.r#type == Some(InstallerType::Portable)
-                    && installer.architecture.is_64_bit() =>
-            {
-                Some(installer.architecture)
-            }
-            _ => None,
-        }
+        let ExeType::Generic(installer) = &self.r#type else {
+            return None;
+        };
+
+        let architecture = installer.architecture;
+        (installer.r#type == Some(InstallerType::Portable) && architecture.is_64_bit())
+            .then_some(architecture)
     }
 }
 
