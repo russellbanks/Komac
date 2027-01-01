@@ -18,7 +18,7 @@ use tokio::try_join;
 use tracing::warn;
 use winget_types::{
     InstallerManifest, PackageIdentifier, PackageVersion,
-    installer::{Architecture, Installer, InstallerType, NestedInstallerFiles},
+    installer::{Architecture, Installer, InstallerType, NestedInstallerFiles, Switches},
     url::{DecodedUrl, ReleaseNotesUrl},
 };
 
@@ -168,6 +168,7 @@ impl UpdateVersion {
             })
             .await?;
 
+        let previous = PreviousInstallers::new(&manifests.installer);
         let installers = download_results
             .into_values()
             .flat_map(|analyzer| {
@@ -176,16 +177,13 @@ impl UpdateVersion {
                     .as_ref()
                     .map(|zip| zip.possible_installer_files.clone())
                     .unwrap_or_default();
-                let mut installers = analyzer.into_installers();
-                for installer in &mut installers {
-                    carry_over_nested_installer(
-                        installer,
-                        &manifests.installer,
-                        &possible_installer_files,
-                    );
-                    carry_over_installer_type(installer, &manifests.installer);
-                }
-                installers
+                analyzer
+                    .into_installers()
+                    .into_iter()
+                    .flat_map(|installer| {
+                        merge_with_previous(installer, &previous, &possible_installer_files)
+                    })
+                    .collect::<Vec<_>>()
             })
             .collect();
 
@@ -504,6 +502,186 @@ fn previous_nested_files(
         .collect()
 }
 
+/// The previous version's installers, used to fill in what analysis can't detect.
+struct PreviousInstallers<'a> {
+    manifest: &'a InstallerManifest,
+
+    /// Each installer with the fields it inherits from the root of the manifest applied.
+    installers: Vec<Installer>,
+
+    /// The fields from the root of the manifest that apply to the whole package rather than to a
+    /// type of installer, for installers that don't match a previous one.
+    package_wide: Installer,
+}
+
+impl<'a> PreviousInstallers<'a> {
+    fn new(manifest: &'a InstallerManifest) -> Self {
+        macro_rules! root_installer {
+            ($($field:ident),* $(,)?) => {
+                Installer {
+                    $($field: manifest.$field.clone(),)*
+                    ..Installer::default()
+                }
+            };
+        }
+
+        let root = root_installer!(
+            locale,
+            platform,
+            minimum_os_version,
+            r#type,
+            nested_installer_type,
+            nested_installer_files,
+            scope,
+            install_modes,
+            switches,
+            success_codes,
+            expected_return_codes,
+            upgrade_behavior,
+            commands,
+            protocols,
+            file_extensions,
+            dependencies,
+            package_family_name,
+            product_code,
+            capabilities,
+            restricted_capabilities,
+            markets,
+            aborts_terminal,
+            release_date,
+            install_location_required,
+            require_explicit_upgrade,
+            display_install_warnings,
+            unsupported_os_architectures,
+            unsupported_arguments,
+            apps_and_features_entries,
+            elevation_requirement,
+            installation_metadata,
+            download_command_prohibited,
+            repair_behavior,
+            archive_binaries_depend_on_path,
+        );
+
+        Self {
+            manifest,
+            installers: manifest
+                .installers
+                .iter()
+                .map(|installer| merge_installer(installer.clone(), root.clone()))
+                .collect(),
+            package_wide: Installer {
+                platform: root.platform,
+                minimum_os_version: root.minimum_os_version,
+                commands: root.commands.clone(),
+                protocols: root.protocols.clone(),
+                file_extensions: root.file_extensions.clone(),
+                dependencies: root.dependencies,
+                ..Installer::default()
+            },
+        }
+    }
+}
+
+/// Fills in what analysis couldn't detect for an installer from the previous installer it matches.
+///
+/// An installer matches a previous installer of the same type, scope, and architecture. If its
+/// architecture couldn't be detected and the previous version used the same file for several
+/// architectures, it's split back into one installer per architecture. Installers without a match,
+/// such as a newly added installer type, only get the package-wide fields.
+fn merge_with_previous(
+    mut installer: Installer,
+    previous: &PreviousInstallers<'_>,
+    possible_installer_files: &[Utf8PathBuf],
+) -> Vec<Installer> {
+    let candidates = previous
+        .installers
+        .iter()
+        .filter(|previous| {
+            (previous.r#type == installer.r#type
+                || (is_exe_or_portable(previous.r#type) && is_exe_or_portable(installer.r#type)))
+                && (installer.scope.is_none()
+                    || previous.scope.is_none()
+                    || previous.scope == installer.scope)
+        })
+        .collect::<Vec<_>>();
+
+    let same_architecture = candidates
+        .iter()
+        .filter(|previous| previous.architecture == installer.architecture)
+        .min_by_key(|previous| {
+            levenshtein(
+                file_name(previous.url.as_str()),
+                file_name(installer.url.as_str()),
+            )
+        });
+
+    let matches = if let Some(previous) = same_architecture {
+        vec![*previous]
+    } else if installer.architecture == Architecture::Neutral
+        && candidates
+            .first()
+            .is_some_and(|first| candidates.iter().all(|previous| previous.url == first.url))
+    {
+        candidates
+    } else {
+        Vec::new()
+    };
+
+    if matches.is_empty() {
+        carry_over_nested_installer(&mut installer, previous.manifest, possible_installer_files);
+        carry_over_installer_type(&mut installer, previous.manifest);
+        return vec![merge_installer(installer, previous.package_wide.clone())];
+    }
+
+    matches
+        .into_iter()
+        .map(|previous| {
+            let detected_nested_files = !installer.nested_installer_files.is_empty();
+            let mut merged = merge_installer(installer.clone(), without_version_specific(previous));
+            merged.architecture = previous.architecture;
+            if is_exe_or_portable(installer.r#type) {
+                merged.r#type = previous.r#type;
+            }
+            if is_exe_or_portable(merged.nested_installer_type.map(InstallerType::from))
+                && is_exe_or_portable(previous.nested_installer_type.map(InstallerType::from))
+            {
+                merged.nested_installer_type = previous.nested_installer_type;
+            }
+            if !detected_nested_files {
+                merged.nested_installer_files = merged
+                    .nested_installer_files
+                    .iter()
+                    .map(|nested_file| fix_relative_path(nested_file, possible_installer_files))
+                    .collect();
+            }
+            merged
+        })
+        .collect()
+}
+
+/// Fills the fields of `installer` that are unset from `other`, keeping the switches of `installer`
+/// if it has any.
+fn merge_installer(installer: Installer, mut other: Installer) -> Installer {
+    if !installer.switches.is_empty() {
+        other.switches = Switches::default();
+    }
+    installer.merge_with(other)
+}
+
+/// Clears the fields of a previous installer that change with every version.
+fn without_version_specific(previous: &Installer) -> Installer {
+    Installer {
+        product_code: None,
+        apps_and_features_entries: Default::default(),
+        release_date: None,
+        ..previous.clone()
+    }
+}
+
+fn file_name(url: &str) -> &str {
+    url.rsplit('/').next().unwrap_or(url)
+}
+
 /// Points a nested file at the closest matching file in the new zip, as paths often contain the
 /// version.
 fn fix_relative_path(
@@ -529,18 +707,22 @@ fn fix_relative_path(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::{collections::BTreeSet, str::FromStr};
 
     use camino::Utf8PathBuf;
     use rstest::rstest;
     use winget_types::{
         InstallerManifest,
-        installer::{Architecture, Installer, InstallerType, NestedInstallerFiles},
+        installer::{
+            Architecture, Installer, InstallerType, MinimumOSVersion, NestedInstallerFiles, Scope,
+            UpgradeBehavior,
+        },
+        url::DecodedUrl,
     };
 
     use super::{
-        carry_over_installer_type, carry_over_nested_installer, fix_relative_path,
-        suggest_release_notes_url,
+        PreviousInstallers, carry_over_installer_type, carry_over_nested_installer,
+        fix_relative_path, merge_with_previous, suggest_release_notes_url,
     };
 
     #[rstest]
@@ -783,11 +965,10 @@ mod tests {
             }],
             ..InstallerManifest::default()
         };
-        let mut installer = typed_installer(Architecture::X64, analyzed_type);
+        let installer = typed_installer(Architecture::X64, analyzed_type);
+        let merged = merge_with_previous(installer, &PreviousInstallers::new(&previous), &[]);
 
-        carry_over_installer_type(&mut installer, &previous);
-
-        assert_eq!(installer.r#type, Some(expected));
+        assert_eq!(merged[0].r#type, Some(expected));
     }
 
     #[test]
@@ -825,22 +1006,232 @@ mod tests {
             nested_installer_type: previous_nested_type.try_into().ok(),
             ..previous_manifest()
         };
-        let mut installer = Installer {
+        let installer = Installer {
             nested_installer_type: analyzed_nested_type.try_into().ok(),
             nested_installer_files: nested_files(&["app-x64/app.exe"]),
             ..zip_installer(Architecture::X64)
         };
 
-        carry_over_nested_installer(&mut installer, &previous, &[]);
+        let merged = merge_with_previous(installer, &PreviousInstallers::new(&previous), &[]);
 
         assert_eq!(
-            installer.nested_installer_type.map(InstallerType::from),
+            merged[0].nested_installer_type.map(InstallerType::from),
             Some(expected)
         );
         assert_eq!(
-            installer.nested_installer_files,
+            merged[0].nested_installer_files,
             nested_files(&["app-x64/app.exe"])
         );
+    }
+
+    fn installer(r#type: InstallerType, architecture: Architecture, url: &str) -> Installer {
+        Installer {
+            architecture,
+            r#type: Some(r#type),
+            url: DecodedUrl::from_str(url).unwrap(),
+            ..Installer::default()
+        }
+    }
+
+    fn files(paths: &[&str]) -> Vec<Utf8PathBuf> {
+        paths.iter().map(Utf8PathBuf::from).collect()
+    }
+
+    #[test]
+    fn merges_nested_files_of_same_architecture() {
+        let previous = InstallerManifest {
+            r#type: Some(InstallerType::Zip),
+            nested_installer_type: InstallerType::Portable.try_into().ok(),
+            installers: vec![
+                Installer {
+                    nested_installer_files: nested_files(&["app-x64/app.exe", "app-x64/cli.exe"]),
+                    ..installer(
+                        InstallerType::Zip,
+                        Architecture::X64,
+                        "https://e.com/1.0/app-x64.zip",
+                    )
+                },
+                Installer {
+                    nested_installer_files: nested_files(&[
+                        "app-arm64/app.exe",
+                        "app-arm64/cli.exe",
+                    ]),
+                    ..installer(
+                        InstallerType::Zip,
+                        Architecture::Arm64,
+                        "https://e.com/1.0/app-arm64.zip",
+                    )
+                },
+            ],
+            ..InstallerManifest::default()
+        };
+
+        let merged = merge_with_previous(
+            installer(
+                InstallerType::Zip,
+                Architecture::Arm64,
+                "https://e.com/1.1/app-arm64.zip",
+            ),
+            &PreviousInstallers::new(&previous),
+            &files(&["app-arm64/app.exe", "app-arm64/cli.exe"]),
+        );
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            merged[0].nested_installer_files,
+            nested_files(&["app-arm64/app.exe", "app-arm64/cli.exe"])
+        );
+        assert_eq!(
+            merged[0].nested_installer_type,
+            previous.nested_installer_type
+        );
+    }
+
+    #[test]
+    fn carries_over_root_fields() {
+        let previous = InstallerManifest {
+            upgrade_behavior: Some(UpgradeBehavior::UninstallPrevious),
+            installers: vec![installer(
+                InstallerType::Exe,
+                Architecture::X64,
+                "https://e.com/1.0/setup.exe",
+            )],
+            ..InstallerManifest::default()
+        };
+
+        let merged = merge_with_previous(
+            installer(
+                InstallerType::Exe,
+                Architecture::X64,
+                "https://e.com/1.1/setup.exe",
+            ),
+            &PreviousInstallers::new(&previous),
+            &[],
+        );
+
+        assert_eq!(
+            merged[0].upgrade_behavior,
+            Some(UpgradeBehavior::UninstallPrevious)
+        );
+    }
+
+    #[test]
+    fn splits_neutral_installer_by_previous_architectures() {
+        let url = "https://e.com/app.zip";
+        let previous = InstallerManifest {
+            installers: vec![
+                Installer {
+                    nested_installer_files: nested_files(&["app.exe"]),
+                    ..installer(InstallerType::Zip, Architecture::X86, url)
+                },
+                Installer {
+                    nested_installer_files: nested_files(&["app64.exe"]),
+                    ..installer(InstallerType::Zip, Architecture::X64, url)
+                },
+            ],
+            ..InstallerManifest::default()
+        };
+
+        let merged = merge_with_previous(
+            installer(InstallerType::Zip, Architecture::Neutral, url),
+            &PreviousInstallers::new(&previous),
+            &files(&["app.exe", "app64.exe"]),
+        );
+
+        assert_eq!(
+            merged
+                .iter()
+                .map(|installer| (
+                    installer.architecture,
+                    installer.nested_installer_files.clone()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (Architecture::X86, nested_files(&["app.exe"])),
+                (Architecture::X64, nested_files(&["app64.exe"])),
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_installers_without_a_previous_match() {
+        let previous = InstallerManifest {
+            installers: vec![Installer {
+                nested_installer_files: nested_files(&["app.exe"]),
+                ..installer(
+                    InstallerType::Zip,
+                    Architecture::X64,
+                    "https://e.com/1.0/app.zip",
+                )
+            }],
+            ..InstallerManifest::default()
+        };
+        let msi = installer(
+            InstallerType::Wix,
+            Architecture::X64,
+            "https://e.com/1.1/app.msi",
+        );
+
+        let merged = merge_with_previous(msi.clone(), &PreviousInstallers::new(&previous), &[]);
+
+        assert_eq!(merged, vec![msi]);
+    }
+
+    #[test]
+    fn gives_unmatched_installers_package_wide_fields() {
+        let minimum_os_version = MinimumOSVersion::from_str("10.0.17763.0").ok();
+        let previous = InstallerManifest {
+            minimum_os_version,
+            upgrade_behavior: Some(UpgradeBehavior::UninstallPrevious),
+            installers: vec![installer(
+                InstallerType::Zip,
+                Architecture::X64,
+                "https://e.com/1.0/app.zip",
+            )],
+            ..InstallerManifest::default()
+        };
+
+        let merged = merge_with_previous(
+            installer(
+                InstallerType::Wix,
+                Architecture::X64,
+                "https://e.com/1.1/app.msi",
+            ),
+            &PreviousInstallers::new(&previous),
+            &[],
+        );
+
+        assert_eq!(merged[0].minimum_os_version, minimum_os_version);
+        assert_eq!(merged[0].upgrade_behavior, None);
+    }
+
+    #[test]
+    fn keeps_detected_values_and_skips_version_specific_ones() {
+        let previous = InstallerManifest {
+            installers: vec![Installer {
+                scope: Some(Scope::Machine),
+                product_code: Some(String::from("App 1.0")),
+                ..installer(
+                    InstallerType::Nullsoft,
+                    Architecture::X64,
+                    "https://e.com/1.0/setup.exe",
+                )
+            }],
+            ..InstallerManifest::default()
+        };
+        let new = Installer {
+            scope: Some(Scope::Machine),
+            upgrade_behavior: Some(UpgradeBehavior::Install),
+            ..installer(
+                InstallerType::Nullsoft,
+                Architecture::X64,
+                "https://e.com/1.1/setup.exe",
+            )
+        };
+
+        let merged = merge_with_previous(new.clone(), &PreviousInstallers::new(&previous), &[]);
+
+        assert_eq!(merged, vec![new]);
     }
 
     #[test]
