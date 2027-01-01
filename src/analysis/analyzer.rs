@@ -6,7 +6,7 @@ use std::{
 use camino::Utf8Path;
 use color_eyre::eyre::{Result, bail};
 use winget_types::{
-    installer::Installer,
+    installer::{Architecture, Installer},
     locale::{Copyright, PackageName, Publisher},
 };
 
@@ -25,6 +25,7 @@ pub struct Analyzer<'reader, R: Read + Seek> {
     pub package_name: Option<PackageName>,
     pub publisher: Option<Publisher>,
     pub installers: Vec<Installer>,
+    pub portable_pe_architecture: Option<Architecture>,
     pub zip: Option<Zip<&'reader mut R>>,
 }
 
@@ -53,6 +54,7 @@ impl<'reader, R: Read + Seek> Analyzer<'reader, R> {
                 let mut exe = Exe::new(reader)?;
                 return Ok(Self {
                     installers: exe.installers(),
+                    portable_pe_architecture: exe.portable_pe_architecture(),
                     copyright: exe
                         .legal_copyright
                         .take()
@@ -94,6 +96,7 @@ impl<R: Read + Seek> Default for Analyzer<'_, R> {
             package_name: None,
             publisher: None,
             installers: Vec::default(),
+            portable_pe_architecture: None,
             zip: None,
         }
     }

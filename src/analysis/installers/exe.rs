@@ -2,7 +2,7 @@ use std::io::{Read, Seek};
 
 use color_eyre::Result;
 use inno::{Inno, InnoInner, error::InnoError};
-use winget_types::installer::{Installer, InstallerType};
+use winget_types::installer::{Architecture, Installer, InstallerType};
 
 use super::{super::Installers, AdvancedInstaller, Burn, Nsis, Squirrel};
 use crate::{
@@ -146,6 +146,16 @@ impl Exe {
             product_name,
             company_name,
         })
+    }
+
+    pub fn portable_pe_architecture(&self) -> Option<Architecture> {
+        let ExeType::Generic(installer) = &self.r#type else {
+            return None;
+        };
+
+        let architecture = installer.architecture;
+        (installer.r#type == Some(InstallerType::Portable) && architecture.is_64_bit())
+            .then_some(architecture)
     }
 }
 
