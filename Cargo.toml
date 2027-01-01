@@ -71,7 +71,7 @@ itoa = "1.0.19"
 jiff = { version = "0.2.46", features = ["serde"] }
 keyring-core = "1.1.0"
 lzma-rust2 = { version = "0.25.0", features = ["std"] }
-memchr = "2.8.3"
+memchr = "2.8.4"
 msi = "0.11.1"
 nt-time = { version = "0.15.0", features = ["jiff"] }
 open = "5.4.5"
