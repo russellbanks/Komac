@@ -155,17 +155,20 @@ impl UpdateVersion {
         let manifests = package.manifests_mut().unwrap();
 
         let download_results = files
-            .analyze(|architecture, possible_installer_files| {
-                previous_zip_installer(&manifests.installer, architecture)
-                    .map(|previous_installer| {
-                        previous_nested_files(
-                            previous_installer,
-                            &manifests.installer,
-                            possible_installer_files,
-                        )
-                    })
-                    .unwrap_or_default()
-            })
+            .analyze(
+                previous_portable_architecture(&manifests.installer, self.urls.len()),
+                |architecture, possible_installer_files| {
+                    previous_zip_installer(&manifests.installer, architecture)
+                        .map(|previous_installer| {
+                            previous_nested_files(
+                                previous_installer,
+                                &manifests.installer,
+                                possible_installer_files,
+                            )
+                        })
+                        .unwrap_or_default()
+                },
+            )
             .await?;
 
         let installers = download_results
@@ -467,6 +470,21 @@ fn previous_zip_installer(
     })
 }
 
+fn previous_portable_architecture(
+    manifest: &InstallerManifest,
+    incoming_urls: usize,
+) -> Option<Architecture> {
+    match (incoming_urls, manifest.installers.as_slice()) {
+        (1, [installer])
+            if installer.r#type.or(manifest.r#type) == Some(InstallerType::Portable)
+                && installer.architecture.is_64_bit() =>
+        {
+            Some(installer.architecture)
+        }
+        _ => None,
+    }
+}
+
 /// Finds the previous installer of the same architecture whose type matches, or the only one whose
 /// type matches.
 fn previous_installer<F>(
@@ -540,7 +558,7 @@ mod tests {
 
     use super::{
         carry_over_installer_type, carry_over_nested_installer, fix_relative_path,
-        suggest_release_notes_url,
+        previous_portable_architecture, suggest_release_notes_url,
     };
 
     #[rstest]
@@ -606,6 +624,44 @@ mod tests {
 
     fn zip_installer(architecture: Architecture) -> Installer {
         typed_installer(architecture, InstallerType::Zip)
+    }
+
+    #[rstest]
+    #[case::root_type(Some(InstallerType::Portable), None, 1, 1, Some(Architecture::X64))]
+    #[case::entry_type(None, Some(InstallerType::Portable), 1, 1, Some(Architecture::X64))]
+    #[case::entry_overrides_root(
+        Some(InstallerType::Portable),
+        Some(InstallerType::Exe),
+        1,
+        1,
+        None
+    )]
+    #[case::multiple_previous(Some(InstallerType::Portable), None, 2, 1, None)]
+    #[case::multiple_incoming(Some(InstallerType::Portable), None, 1, 2, None)]
+    fn uses_only_one_previous_portable_installer(
+        #[case] root_type: Option<InstallerType>,
+        #[case] entry_type: Option<InstallerType>,
+        #[case] previous: usize,
+        #[case] incoming: usize,
+        #[case] expected: Option<Architecture>,
+    ) {
+        let manifest = InstallerManifest {
+            r#type: root_type,
+            installers: vec![
+                Installer {
+                    architecture: Architecture::X64,
+                    r#type: entry_type,
+                    ..Installer::default()
+                };
+                previous
+            ],
+            ..InstallerManifest::default()
+        };
+
+        assert_eq!(
+            previous_portable_architecture(&manifest, incoming),
+            expected
+        );
     }
 
     fn previous_manifest() -> InstallerManifest {
