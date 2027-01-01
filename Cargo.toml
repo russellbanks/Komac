@@ -41,7 +41,7 @@ lto = true
 strip = true
 
 [dependencies]
-anstream = "1.0.0"
+anstream = "1.0.1"
 base64ct = { version = "1.8.3", features = ["std"] }
 bitflags = "2.13.2"
 bon = "3.10.3"
