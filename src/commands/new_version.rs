@@ -58,7 +58,14 @@ pub struct NewVersion {
     #[arg(short = 'v', long = "version", help = fl!("arg-version"))]
     version: Option<PackageVersion>,
 
-    #[arg(short, long, num_args = 1.., value_hint = clap::ValueHint::Url, help = fl!("arg-urls"))]
+    #[arg(
+        short,
+        long,
+        num_args = 1..,
+        value_hint = clap::ValueHint::Url,
+        value_parser = crate::manifests::url::parse_installer_url,
+        help = fl!("arg-urls")
+    )]
     urls: Vec<Url>,
 
     #[arg(long)]

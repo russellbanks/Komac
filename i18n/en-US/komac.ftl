@@ -304,4 +304,5 @@ arg-update-release-notes-url = URL to package's release notes
 arg-update-replace = Package version to replace
 arg-update-resolves = List of issues that updating this package would resolve
 arg-urls = Direct download URLs of the package's installers, separated by a space
+error-multiple-urls-in-one-argument = This value holds more than one URL. Each installer URL must be passed as its own argument, separated by a space.
 arg-version = The package's version
